@@ -6,8 +6,8 @@
 <section class="page-header">
   <h1>Users</h1>
   <div class="actions">
-    <a class="button" href="/admin/users/new">+ New user</a>
-    <a class="link-btn" href="/admin/sensors">→ sensors</a>
+    <a class="button" href="{{ base_path }}/admin/users/new">+ New user</a>
+    <a class="link-btn" href="{{ base_path }}/admin/sensors">→ sensors</a>
   </div>
 </section>
 
@@ -67,9 +67,9 @@
         {% endif %}
       </td>
       <td class="actions-col">
-        <a class="link-btn" href="/admin/users/{{ u.id }}/edit">edit</a>
+        <a class="link-btn" href="{{ base_path }}/admin/users/{{ u.id }}/edit">edit</a>
         {% if u.id != self_id %}
-        <form method="post" action="/admin/users/{{ u.id }}/delete"
+        <form method="post" action="{{ base_path }}/admin/users/{{ u.id }}/delete"
               style="display:inline"
               onsubmit="return confirm('Delete user {{ u.username }}? This is permanent.');">
           <button type="submit" class="link-btn danger">delete</button>

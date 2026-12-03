@@ -57,6 +57,10 @@ use crate::{
 #[derive(Template)]
 #[template(path = "users_list.html")]
 pub struct UsersListTemplate {
+    /// URL path prefix the app is served under ("" at the root,
+    /// "/app" behind a path-prefixed reverse proxy). Every URL the
+    /// template emits is prefixed with it.
+    pub base_path: String,
     pub user: Option<SessionUser>,
     pub users: Vec<User>,
     pub self_id: i32,
@@ -70,6 +74,10 @@ pub struct UsersListTemplate {
 #[derive(Template)]
 #[template(path = "users_form.html")]
 pub struct UserFormTemplate {
+    /// URL path prefix the app is served under ("" at the root,
+    /// "/app" behind a path-prefixed reverse proxy). Every URL the
+    /// template emits is prefixed with it.
+    pub base_path: String,
     pub user: Option<SessionUser>,
     pub mode: FormMode,
     pub id: i32,
@@ -169,6 +177,7 @@ pub async fn list(
     // ids > i32::MAX, but the table can't produce such values.
     let self_id = user.user_id as i32;
     let tmpl = UsersListTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         users,
         self_id,
@@ -186,6 +195,7 @@ pub async fn new_form(
     require_admin(&user)?;
     let _ = state; // no DB calls needed for the empty form
     let tmpl = UserFormTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         mode: FormMode::New,
         id: 0,
@@ -260,7 +270,7 @@ pub async fn create(
         new_username = %parsed.username,
         "created user"
     );
-    Ok(Redirect::to("/admin/users").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/users")).into_response())
 }
 
 /// `GET /admin/users/:id/edit` — render the edit form.
@@ -275,6 +285,7 @@ pub async fn edit_form(
         .ok_or(AppError::NotFound)?;
     let is_self = (user.user_id as i32) == target.id;
     let tmpl = UserFormTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         mode: FormMode::Edit,
         id: target.id,
@@ -364,7 +375,7 @@ pub async fn update(
         password_reset = parsed.new_password.is_some(),
         "updated user"
     );
-    Ok(Redirect::to("/admin/users").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/users")).into_response())
 }
 
 /// `POST /admin/users/:id/reset-password` — reset only the password,
@@ -402,7 +413,7 @@ pub async fn reset_password(
         target_id = id,
         "reset user password"
     );
-    Ok(Redirect::to("/admin/users").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/users")).into_response())
 }
 
 /// `POST /admin/users/:id/delete` — hard delete. Refuses to delete
@@ -440,7 +451,7 @@ pub async fn delete(
         target_username = %target.username,
         "deleted user"
     );
-    Ok(Redirect::to("/admin/users").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/users")).into_response())
 }
 
 // --- Helpers -----------------------------------------------------------------
@@ -478,7 +489,7 @@ fn render<T: Template>(tmpl: T) -> AppResult<Response> {
 /// back + an inline error. Same template as the GET forms, so the
 /// submit button + password-format hint stay in sync.
 async fn render_form_with_error(
-    _state: &AppState,
+    state: &AppState,
     user: SessionUser,
     mode: FormMode,
     id: i32,
@@ -487,6 +498,7 @@ async fn render_form_with_error(
 ) -> AppResult<Response> {
     let is_self = mode == FormMode::Edit && (user.user_id as i32) == id;
     let tmpl = UserFormTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         mode,
         id,

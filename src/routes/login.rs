@@ -20,6 +20,10 @@ use crate::{
 #[derive(Template)]
 #[template(path = "login.html")]
 pub struct LoginTemplate {
+    /// URL path prefix the app is served under ("" at the root,
+    /// "/app" behind a path-prefixed reverse proxy). Every URL the
+    /// template emits is prefixed with it.
+    pub base_path: String,
     pub error: Option<String>,
     pub next: Option<String>,
     pub user: Option<SessionUser>,
@@ -33,10 +37,18 @@ pub async fn login_form(
     // If a session cookie is present, send the user to the home page; the
     // home page will bounce them to /login if the session is invalid.
     if parse_session_cookie(&headers).is_some() {
-        return Redirect::to(q.next.as_deref().unwrap_or("/")).into_response();
+        // `next` already carries the prefix (the auth middleware
+        // builds it from the original URI); the fallback home page
+        // does not, so it gets prefixed here.
+        let target = match q.next.as_deref() {
+            Some(n) => n.to_string(),
+            None => state.config.base_path.join("/"),
+        };
+        return Redirect::to(&target).into_response();
     }
     let _ = state.config.cookie_secret_if_present();
     let tmpl = LoginTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         error: None,
         next: q.next,
         user: None,
@@ -105,6 +117,7 @@ pub async fn login_submit(
                 "Invalid username or password",
                 form.next,
                 StatusCode::UNAUTHORIZED,
+                state.config.base_path.as_str(),
             ));
         }
     };
@@ -121,11 +134,11 @@ pub async fn login_submit(
     let cookie_header = format_set_cookie(
         COOKIE_NAME,
         &value,
-        "/",
+        state.config.cookie_path(),
         Some(crate::auth::session::TTL_SECS),
     );
 
-    let next = sanitize_next(form.next.as_deref());
+    let next = sanitize_next(form.next.as_deref(), &state.config.base_path);
     let mut resp = Redirect::to(&next).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
@@ -138,10 +151,10 @@ pub async fn login_submit(
 /// `next` is taken straight from a query/form field, so we must defend
 /// against open-redirect attacks. Only relative paths starting with `/`
 /// (and not `//`) are allowed; anything else falls back to `/`.
-fn sanitize_next(next: Option<&str>) -> String {
+fn sanitize_next(next: Option<&str>, base: &crate::paths::BasePath) -> String {
     match next {
         Some(s) if s.starts_with('/') && !s.starts_with("//") => s.to_string(),
-        _ => "/".to_string(),
+        _ => base.join("/"),
     }
 }
 
@@ -170,9 +183,11 @@ fn strip_tz_param(url: &str) -> String {
     }
 }
 
-pub async fn logout() -> Response {
-    let cookie_header = format_set_cookie(COOKIE_NAME, "", "/", Some(0));
-    let mut resp = Redirect::to("/login").into_response();
+pub async fn logout(State(state): State<AppState>) -> Response {
+    let cookie_header =
+        format_set_cookie(COOKIE_NAME, "", state.config.cookie_path(), Some(0));
+    let login = state.config.base_path.join("/login");
+    let mut resp = Redirect::to(&login).into_response();
     if let Ok(v) = HeaderValue::from_str(&cookie_header) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
@@ -222,7 +237,12 @@ pub async fn set_tz(
     let prev_tz = user.tz_offset_secs;
     let new_session = user.with_tz(parsed);
     let value = encode_cookie(&new_session, state.config.cookie_secret.as_bytes());
-    let cookie_header = format_set_cookie(COOKIE_NAME, &value, "/", Some(TTL_SECS));
+    let cookie_header = format_set_cookie(
+        COOKIE_NAME,
+        &value,
+        state.config.cookie_path(),
+        Some(TTL_SECS),
+    );
 
     // One-line audit trail. Without this, the only way to debug "did the
     // cookie actually get set?" is to tcpdump the response headers or
@@ -244,7 +264,10 @@ pub async fn set_tz(
     // Strip tz_offset_secs (and legacy tz_offset_hours) from the
     // redirect target so the freshly-set session cookie isn't
     // overridden by a stale URL param (see strip_tz_param for the why).
-    let next = strip_tz_param(&sanitize_next(form.next.as_deref()));
+    let next = strip_tz_param(&sanitize_next(
+        form.next.as_deref(),
+        &state.config.base_path,
+    ));
     let mut resp = Redirect::to(&next).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
@@ -286,7 +309,12 @@ pub async fn select_cdrs(
 ) -> AppResult<Response> {
     let new_session = user.with_selection(req.ids);
     let value = encode_cookie(&new_session, state.config.cookie_secret.as_bytes());
-    let cookie_header = format_set_cookie(COOKIE_NAME, &value, "/", Some(TTL_SECS));
+    let cookie_header = format_set_cookie(
+        COOKIE_NAME,
+        &value,
+        state.config.cookie_path(),
+        Some(TTL_SECS),
+    );
     let mut resp = (StatusCode::NO_CONTENT, "").into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie_header) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -296,16 +324,30 @@ pub async fn select_cdrs(
 
 /// Build a Set-Cookie header value with HttpOnly + SameSite=Lax.
 /// `max_age_secs = Some(0)` clears the cookie.
-fn format_set_cookie(name: &str, value: &str, path: &str, max_age_secs: Option<i64>) -> String {
-    let mut s = format!("{name}={value}; Path={path}; HttpOnly; SameSite=Lax");
+fn format_set_cookie(
+    name: &str,
+    value: &str,
+    path: impl AsRef<str>,
+    max_age_secs: Option<i64>,
+) -> String {
+    let mut s = format!(
+        "{name}={value}; Path={}; HttpOnly; SameSite=Lax",
+        path.as_ref()
+    );
     if let Some(age) = max_age_secs {
         s.push_str(&format!("; Max-Age={age}"));
     }
     s
 }
 
-fn render_login_error(msg: &str, next: Option<String>, status: StatusCode) -> Response {
+fn render_login_error(
+    msg: &str,
+    next: Option<String>,
+    status: StatusCode,
+    base_path: &str,
+) -> Response {
     let tmpl = LoginTemplate {
+        base_path: base_path.to_string(),
         error: Some(msg.into()),
         next,
         user: None,

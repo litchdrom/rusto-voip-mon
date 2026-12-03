@@ -2,13 +2,14 @@
 
 use axum::{
     body::Body,
-    extract::Request,
+    extract::{Extension, OriginalUri, Request},
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
 
 use crate::auth::session::COOKIE_NAME;
+use crate::paths::BasePath;
 
 /// Redirect to `/login` if the request has no session cookie. If a cookie
 /// is present, the actual signature verification is still done by the
@@ -16,6 +17,11 @@ use crate::auth::session::COOKIE_NAME;
 /// UX shortcut so anonymous users land on the login page instead of seeing
 /// a 401.
 pub async fn require_login(
+    Extension(base): Extension<BasePath>,
+    // The URI as the browser sent it, before `Router::nest` stripped
+    // the base path off. Falls back to the current URI when the app
+    // is served at the root, so this works in both modes.
+    original: OriginalUri,
     axum_extra::TypedHeader(cookies): axum_extra::TypedHeader<
         axum_extra::headers::Cookie,
     >,
@@ -25,18 +31,25 @@ pub async fn require_login(
     if cookies.get(COOKIE_NAME).is_some() {
         next.run(req).await
     } else {
-        // Preserve the originally-requested URL so we can bounce back after login.
-        let target = req
-            .uri()
+        // Preserve the originally-requested URL so we can bounce back
+        // after login. This must carry the base path — the browser
+        // resolves it against the proxy's host, not the app's.
+        let target = original
+            .0
             .path_and_query()
             .map(|pq| pq.to_string())
             .unwrap_or_else(|| "/".to_string());
-        let next_param = if target == "/" {
+        // The home page needs no `next` — it is where the operator
+        // lands anyway. Both spellings count: the canonical
+        // `/app/` and the bare `/app` that redirects to it.
+        let is_home = target == base.join("/") || target == base.as_str();
+        let next_param = if is_home {
             String::new()
         } else {
             format!("?next={}", urlencode(&target))
         };
-        Redirect::to(&format!("/login{next_param}")).into_response()
+        let login = base.join("/login");
+        Redirect::to(&format!("{login}{next_param}")).into_response()
     }
 }
 

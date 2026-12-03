@@ -31,6 +31,23 @@ request but with `Authorization: Bearer …` instead.
 
 ---
 
+## Serving under a path prefix
+
+Every endpoint below is written without a prefix. If the app runs
+behind a reverse proxy under a path prefix, set `BASE_PATH` and the
+prefix is prepended to every path — request and response alike:
+
+```bash
+BASE_PATH=/app
+```
+
+With that set, `GET /cdr/3407244` becomes `GET /app/cdr/3407244`, and
+the `Location:` header of every redirect points inside the prefix
+(`/app/login`, not `/login`). The API's own paths are unchanged
+otherwise — the prefix is purely a mount point.
+
+---
+
 ## Health
 
 ### `GET /healthz`

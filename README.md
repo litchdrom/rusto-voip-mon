@@ -131,7 +131,89 @@ VoIPmonitor host. `docker-compose.yml` shows the wiring.
 | `APP_TZ_OFFSET_SECS` | no | `0` | Default operator-display TZ (seconds from UTC). Shifts the "today" window, label, and per-operator fallback. Whole-hour zones: `28800` for UTC+8, `-18000` for UTC-5. Half/quarter-hour zones also supported: `19800` for IST (UTC+5:30), `20700` for Nepal (UTC+5:45), `45900` for Chatham (UTC+12:45). Range `-43200..=50400`. Operators can override per-session from the topbar TZ selector. |
 | `APP_DB_TZ_OFFSET_SECS` | no | `0` | TZ offset, in **seconds**, of the **stored** `calldate` values in the VoIPmonitor DB. Default 0 because the standard VoIPmonitor convention is to store `DATETIME` in UTC. Set non-zero only when your MySQL session is configured for server-local time (e.g. `19800` for IST +5:30 storage, `28800` for UTC+8 wall-clock, `-18000` for US Eastern). Range `-43200..=50400`. Conversion is applied at the SQL→view boundary so all displayed times are in the operator's chosen TZ; the inverse shift is applied at the filter-bind layer so naive `from`/`to` filter bounds stay in operator-TZ semantics end-to-end. |
 | `APP_QUERY_TIMEOUT_SECS` | no | `30` | Per-query DB timeout; `0` disables. On hit the client gets a 504. |
+| `BASE_PATH` | no | *(empty)* | URL path prefix the app is served under, e.g. `/app` behind a reverse proxy that maps `https://host/app/` onto it. Every generated URL carries it — links, form actions, asset `href`s, `fetch()` targets, and redirect `Location:` headers — and the router only answers under it. Empty means "served at the root". |
 | `RUST_LOG` | no | `info` | Standard tracing filter — `rusto_voip_mon=debug` for verbose |
+
+## Behind a reverse proxy (path prefix)
+
+The app can be served under a URL prefix so it can live behind Apache
+/ nginx on a host that serves other things. Set `BASE_PATH` to the
+prefix and every generated URL carries it — links, form actions, the
+stylesheet link, the `fetch()` targets in the page JS, and the
+`Location:` header of every redirect. The router only answers under
+the prefix, so the bare `/login` on the proxy's host is not a second,
+broken copy of the app.
+
+### Apache 2
+
+```apache
+<VirtualHost *:443>
+    ServerName voip.example.com
+
+    SSLEngine on
+    # ... certs ...
+
+    # The app needs to know its prefix so it can build correct URLs.
+    ProxyPreserveHost On
+    ProxyPass        /app/ http://127.0.0.1:8080/
+    ProxyPassReverse /app/ http://127.0.0.1:8080/
+</VirtualHost>
+```
+
+and in the app's environment:
+
+```bash
+BASE_PATH=/app
+```
+
+The proxy strips the prefix before forwarding, so the backend still
+sees `/login`, `/cdr/123` and friends — the inner routes are
+unchanged.
+
+**Static assets.** `style.css` and `app.js` are served by the app
+itself from the `static/` directory next to the binary, under the
+prefix (`/app/static/css/style.css`). Make sure `static/` is deployed
+alongside the binary and that the service's working directory is
+right — `ServeDir` resolves it relative to the process CWD.
+
+**Trailing slash.** The app is mounted at `/app/` *with* the slash —
+that is the canonical URL, and it is what the app's own links point
+at. A request for the bare `/app` gets a 307 redirect to `/app/`, so
+either spelling works.
+
+**The session cookie** is scoped to the prefix (`Path=/app`), so two
+apps on the same host don't fight over the cookie name.
+
+**Don't strip the prefix twice.** `ProxyPass /app/ http://127.0.0.1:8080/`
+(the trailing slash on both sides) strips `/app`. If you instead use
+`ProxyPass /app http://127.0.0.1:8080/app`, the prefix is passed
+through and the backend still sees `/app/...` — that also works, and
+`BASE_PATH` stays the same either way.
+
+**Don't use `ProxyPassReverse` alone.** It only rewrites `Location:`
+headers that carry the backend's host:port. This app emits relative
+`Location:` values (`/app/login`), which the proxy leaves alone — so
+without `BASE_PATH` the redirect would send the browser to
+`https://host/login` and not to `/app/login`.
+
+### nginx
+
+```nginx
+location /app/ {
+    proxy_pass http://127.0.0.1:8080/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+plus `BASE_PATH=/app` in the app's environment.
+
+### Without a prefix
+
+Leave `BASE_PATH` unset. The app serves at the root exactly as
+before — the prefix is opt-in and the default behaviour is
+unchanged.
 
 ## Pcap storage layout (assumed)
 

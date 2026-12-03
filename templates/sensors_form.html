@@ -6,7 +6,7 @@
 <section class="page-header">
   <h1>{{ mode.title() }}</h1>
   <div class="actions">
-    <a class="link-btn" href="/admin/sensors" onclick="history.back(); return false;">← back to list</a>
+    <a class="link-btn" href="{{ base_path }}/admin/sensors" onclick="history.back(); return false;">← back to list</a>
   </div>
 </section>
 
@@ -81,7 +81,7 @@
 
   <div class="form-actions">
     <button type="submit" class="button primary">{{ mode.submit_label() }}</button>
-    <a class="link-btn" href="/admin/sensors">cancel</a>
+    <a class="link-btn" href="{{ base_path }}/admin/sensors">cancel</a>
   </div>
 </form>
 

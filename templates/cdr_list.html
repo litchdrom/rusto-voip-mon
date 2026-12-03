@@ -9,7 +9,7 @@
      navigations. The <noscript> button falls back to a regular form
      submit (which does redirect + re-run the search, but at least
      the JS-disabled path is covered). #}
-  <form method="post" action="/tz" class="tz-form" id="tz-form">
+  <form method="post" action="{{ base_path }}/tz" class="tz-form" id="tz-form">
     <label for="tz-select" class="muted small">TZ</label>
     <select name="tz_offset_secs" id="tz-select">
       {{ tz_options_html|safe }}
@@ -94,7 +94,7 @@
    button label always reflects the live JS Set so we don't lie. #}
 <script id="selected-cdr-ids" type="application/json">{{ selected_cdr_ids|json }}</script>
 
-<form method="get" action="/" class="filters" id="cdr-filter-form"
+<form method="get" action="{{ base_path }}/" class="filters" id="cdr-filter-form"
       onsubmit="var b=document.getElementById('apply-btn'); if(b){b.classList.add('loading'); setTimeout(function(){b.disabled=true;},0);}">
   {# Carry the active TZ into the URL so the filter view is shareable
      and survives even if the session cookie is dropped. Server precedence
@@ -217,9 +217,9 @@
        place). No-JS users get a plain link to "/" instead — it's the
        same destination (today's window, no other filters). #}
     <button type="button" class="link-btn js-only" onclick="resetAllFilters()">Reset all</button>
-    <noscript><a class="link" href="/">Reset to today</a></noscript>
-    <a class="link" href="/">Today</a>
-    <a class="link" href="/?from={{ filters.yesterday_from }}&to={{ filters.yesterday_to }}">Yesterday</a>
+    <noscript><a class="link" href="{{ base_path }}/">Reset to today</a></noscript>
+    <a class="link" href="{{ base_path }}/">Today</a>
+    <a class="link" href="{{ base_path }}/?from={{ filters.yesterday_from }}&to={{ filters.yesterday_to }}">Yesterday</a>
     {% if distinct.total_selected > 0 %}
       <span class="muted js-only">· {{ distinct.total_selected }} value(s) selected</span>
     {% endif %}
@@ -277,7 +277,7 @@
       <td class="num">{{ c.mos_str }}</td>
       <td class="num">{{ c.a_lost.unwrap_or(0) }} / {{ c.b_lost.unwrap_or(0) }}</td>
       <td>{{ c.id_sensor.unwrap_or(0) }}</td>
-      <td><a href="/cdr/{{ c.id }}">view</a></td>
+      <td><a href="{{ base_path }}/cdr/{{ c.id }}">view</a></td>
     </tr>
     {% else %}
     <tr><td colspan="14" class="muted center">No CDRs match the current filter.</td></tr>
@@ -403,7 +403,7 @@ function schedulePersist() {
 async function persistSelection() {
   persistTimer = null;
   try {
-    const resp = await fetch('/cdr/select', {
+    const resp = await fetch('{{ base_path }}/cdr/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: Array.from(selectedIds) })
@@ -493,7 +493,7 @@ async function downloadBatchZipFromIds(ids) {
   const original = btn ? btn.textContent : null;
   if (btn) { btn.disabled = true; btn.textContent = 'Building zip…'; }
   try {
-    const resp = await fetch('/pcap/batch', {
+    const resp = await fetch('{{ base_path }}/pcap/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: Array.from(ids) })
@@ -549,7 +549,7 @@ async function downloadBatchZipFromFilter() {
   btn.disabled = true;
   btn.textContent = 'Building zip…';
   try {
-    const resp = await fetch('/pcap/batch', {
+    const resp = await fetch('{{ base_path }}/pcap/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filter: filter })
@@ -587,7 +587,7 @@ async function downloadBatchCsvFromIds(ids) {
   const original = btn ? btn.textContent : null;
   if (btn) { btn.disabled = true; btn.textContent = 'Building CSV…'; }
   try {
-    const resp = await fetch('/cdr/export.csv', {
+    const resp = await fetch('{{ base_path }}/cdr/export.csv', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: Array.from(ids) })
@@ -642,7 +642,7 @@ async function downloadBatchCsvFromFilter() {
   btn.disabled = true;
   btn.textContent = 'Building CSV…';
   try {
-    const resp = await fetch('/cdr/export.csv', {
+    const resp = await fetch('{{ base_path }}/cdr/export.csv', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filter: filter })

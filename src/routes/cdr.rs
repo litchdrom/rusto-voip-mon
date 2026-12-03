@@ -117,6 +117,10 @@ fn render_tz_options_html(selected_secs: i32, default_secs: i32) -> String {
 #[derive(Template)]
 #[template(path = "cdr_list.html")]
 pub struct CdrListTemplate {
+    /// URL path prefix the app is served under ("" at the root,
+    /// "/app" behind a path-prefixed reverse proxy). Every URL the
+    /// template emits is prefixed with it.
+    pub base_path: String,
     pub user: Option<SessionUser>,
     pub cdrs: Vec<CdrSummary>,
     pub page: u32,
@@ -462,8 +466,13 @@ pub async fn cdr_list(
         &normalized.sensor_ids,
     );
 
+    // These four URLs are built server-side and handed to the template
+    // as ready-made hrefs, so they need the base path here — the
+    // template's `{{ base_path }}` interpolation only covers the URLs
+    // it writes out literally.
+    let base = &state.config.base_path;
     let view = FiltersView::from(&filters, tz);
-    let export_url = format!("/cdr/export.csv{}", view.export_query());
+    let export_url = format!("{}/cdr/export.csv{}", base.as_str(), view.export_query());
     // Same filter, different endpoint — the <noscript> fallback "Download
     // zip of all matching" link. Built server-side so the template can
     // emit a plain <a href="/pcap/batch?filter=..."> without trying to
@@ -472,9 +481,13 @@ pub async fn cdr_list(
         let qs = view.export_query();
         let inner = qs.trim_start_matches('?');
         if inner.is_empty() {
-            "/pcap/batch".to_string()
+            base.join("/pcap/batch")
         } else {
-            format!("/pcap/batch?filter={}", url_encode(inner))
+            format!(
+                "{}/pcap/batch?filter={}",
+                base.as_str(),
+                url_encode(inner)
+            )
         }
     };
 
@@ -488,17 +501,26 @@ pub async fn cdr_list(
     }
 
     let next_url = if has_more {
-        format!("/?{page_q}page={}", normalized.page + 1)
+        format!(
+            "{}/?{page_q}page={}",
+            base.as_str(),
+            normalized.page + 1
+        )
     } else {
         String::new()
     };
     let prev_url = if has_prev {
-        format!("/?{page_q}page={}", normalized.page - 1)
+        format!(
+            "{}/?{page_q}page={}",
+            base.as_str(),
+            normalized.page - 1
+        )
     } else {
         String::new()
     };
 
     let tmpl = CdrListTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user.clone()),
         cdrs: page.rows.clone(),
         selected_cdr_ids: user.selected_cdr_ids.clone(),
@@ -757,7 +779,7 @@ pub async fn cdr_detail(
     let body = format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>CDR #{id}</title>
-<link rel="stylesheet" href="/static/css/style.css"></head>
+<link rel="stylesheet" href="{base_path}/static/css/style.css"></head>
 <body>
 <script>
 // SIP raw-body expand. The toggle button lives in the message row's
@@ -793,22 +815,22 @@ function toggleSipBody(btn) {{
 </script>
 <nav class="topbar">
   <div class="brand">
-    <a href="/">
-      <img src="/static/img/logo.svg" alt="rusto-voip-mon" class="brand-logo">
+    <a href="{base_path}/">
+      <img src="{base_path}/static/img/logo.svg" alt="rusto-voip-mon" class="brand-logo">
       <span class="brand-text">rusto-voip-mon</span>
     </a>
   </div>
   <div class="user">
     {admin_link}
     <span>{username}</span>
-    <form method="post" action="/logout" style="display:inline">
+    <form method="post" action="{base_path}/logout" style="display:inline">
       <button type="submit" class="link-button">Logout</button>
     </form>
   </div>
 </nav>
 <main class="content">
   <h1>CDR #{id}</h1>
-  <p><a href="/" onclick="history.back(); return false;">&larr; back to list</a></p>
+  <p><a href="{base_path}/" onclick="history.back(); return false;">&larr; back to list</a></p>
   <h2>Call</h2>
   <table class="cdrs">
     <tr><th>calldate</th><td>{calldate}</td></tr>
@@ -840,16 +862,13 @@ function toggleSipBody(btn) {{
   {flow_html}
   {sip_html}
 
-  <p><a class="button" href="/pcap/{id}">Download PCAP</a></p>
+  <p><a class="button" href="{base_path}/pcap/{id}">Download PCAP</a></p>
 </main>
 </body></html>"#,
         id = cdr.id,
+        base_path = state.config.base_path.as_str(),
         username = html_escape(&user.username),
-        admin_link = if user.is_admin {
-            r#"<a href="/admin/users" class="admin-link" title="Admin: manage users">admin</a>"#.to_string()
-        } else {
-            String::new()
-        },
+        admin_link = admin_link_html(&state.config.base_path, user.is_admin),
         calldate = cdr.calldate.format("%Y-%m-%d %H:%M:%S"),
         callend = cdr.callend.format("%Y-%m-%d %H:%M:%S"),
         caller = cdr.caller.clone().unwrap_or_default(),
@@ -893,8 +912,13 @@ function toggleSipBody(btn) {{
             &cdr.rtp_b.dst_ip_str,
         ),
         sip_html = render_sip_timeline(&sip_messages),
-        rtp_html = render_rtp_stats(id, &cdr.rtp_a, &cdr.rtp_b),
-        rtp_chart_html = render_rtp_chart_panel(id),
+        rtp_html = render_rtp_stats(
+            state.config.base_path.as_str(),
+            id,
+            &cdr.rtp_a,
+            &cdr.rtp_b,
+        ),
+        rtp_chart_html = render_rtp_chart_panel(state.config.base_path.as_str(), id),
     );
     // Same no-store policy as cdr_list — see the comment there for the
     // reasoning. cdr_detail hosts the per-message `seq-msg-cell` and
@@ -1166,8 +1190,13 @@ pub async fn cdr_audio_wav(
 /// get a player — everything else would be a button that always
 /// fails. The `<audio>` element hides itself via `onerror` if the
 /// endpoint turns out to have no decodable media.
-fn render_audio_players(cdr_id: u64, rtp_a: &cdr::RtpLeg, rtp_b: &cdr::RtpLeg) -> String {
-    fn player(cdr_id: u64, leg: &str, pt: Option<i32>) -> String {
+fn render_audio_players(
+    base_path: &str,
+    cdr_id: u64,
+    rtp_a: &cdr::RtpLeg,
+    rtp_b: &cdr::RtpLeg,
+) -> String {
+    fn player(base_path: &str, cdr_id: u64, leg: &str, pt: Option<i32>) -> String {
         let Some(pt) = pt else { return String::new() };
         let pt = pt as u8;
         if !cdr::wav::is_wav_capable(pt) {
@@ -1176,15 +1205,15 @@ fn render_audio_players(cdr_id: u64, rtp_a: &cdr::RtpLeg, rtp_b: &cdr::RtpLeg) -
         format!(
             "<div class=\"audio-cell\">\
                <audio controls preload=\"none\" \
-                      src=\"/cdr/{cdr_id}/audio.wav?leg={leg}\" \
+                      src=\"{base_path}/cdr/{cdr_id}/audio.wav?leg={leg}\" \
                       onerror=\"this.closest('td').innerHTML=''\"></audio>\
                <small class=\"muted\">{codec} &middot; extracted from pcap</small>\
              </div>",
             codec = cdr::wav::codec_label(pt),
         )
     }
-    let a = player(cdr_id, "a", rtp_a.payload);
-    let b = player(cdr_id, "b", rtp_b.payload);
+    let a = player(base_path, cdr_id, "a", rtp_a.payload);
+    let b = player(base_path, cdr_id, "b", rtp_b.payload);
     if a.is_empty() && b.is_empty() {
         return String::new();
     }
@@ -1817,7 +1846,26 @@ fn rtp_row_html(
 /// B leg" table with the most useful VoIPmonitor-derived quality
 /// metrics. Returns "" when neither leg has any data (failed calls,
 /// early hangups) so the section is omitted entirely.
-fn render_rtp_stats(cdr_id: u64, rtp_a: &cdr::RtpLeg, rtp_b: &cdr::RtpLeg) -> String {
+/// The "admin" link in the detail page's topbar. Built by a helper
+/// rather than inline in the `format!()` argument list: the outer
+/// format!'s named arguments are not in scope inside a nested
+/// `format!()` expression.
+fn admin_link_html(base: &crate::paths::BasePath, is_admin: bool) -> String {
+    if !is_admin {
+        return String::new();
+    }
+    format!(
+        r#"<a href="{}/admin/users" class="admin-link" title="Admin: manage users">admin</a>"#,
+        base.as_str()
+    )
+}
+
+fn render_rtp_stats(
+    base_path: &str,
+    cdr_id: u64,
+    rtp_a: &cdr::RtpLeg,
+    rtp_b: &cdr::RtpLeg,
+) -> String {
     fn dim_or_dash(v: &str) -> &str {
         if v.is_empty() { "<span class=\"muted\">—</span>" } else { v }
     }
@@ -1941,7 +1989,7 @@ fn render_rtp_stats(cdr_id: u64, rtp_a: &cdr::RtpLeg, rtp_b: &cdr::RtpLeg) -> St
     // for other codecs — no dead button. If the pcap turns out to
     // hold no decodable media anyway, the endpoint 404s and the
     // `onerror` handler hides the player.
-    out.push_str(&render_audio_players(cdr_id, rtp_a, rtp_b));
+    out.push_str(&render_audio_players(base_path, cdr_id, rtp_a, rtp_b));
     // Footnote: explain where these come from. Analysts often want
     // to know "is this real-time or stored?" before trusting the
     // numbers — they ARE real-time (VoIPmonitor stores them when the
@@ -2041,7 +2089,7 @@ const RTP_CHART_JS: &str = r#"
     });
   }
   loadChartJs()
-    .then(function() { return fetch('/cdr/' + cdrId + '/rtp-chart.json'); })
+    .then(function() { return fetch('__BASE_PATH__/cdr/' + cdrId + '/rtp-chart.json'); })
     .then(function(r) { return r.ok ? r.json() : null; })
     .then(function(data) {
       if (!data || (!data.a_to_b.length && !data.b_to_a.length)) {
@@ -2137,8 +2185,10 @@ const RTP_CHART_JS: &str = r#"
 })();
 "#;
 
-fn render_rtp_chart_panel(cdr_id: u64) -> String {
-    let js = RTP_CHART_JS.replace("__CDR_ID__", &cdr_id.to_string());
+fn render_rtp_chart_panel(base_path: &str, cdr_id: u64) -> String {
+    let js = RTP_CHART_JS
+        .replace("__CDR_ID__", &cdr_id.to_string())
+        .replace("__BASE_PATH__", base_path);
     format!(
         "<h2>Media timeline</h2>\
          <p class=\"muted small\">\
@@ -2966,6 +3016,30 @@ mod sip_render_tests {
     }
 
     #[test]
+    fn audio_player_carries_the_base_path() {
+        // Behind a path-prefixed reverse proxy the player's `src`
+        // must point inside the prefix, or the browser asks the proxy
+        // for `/cdr/42/audio.wav` — outside the app's mount point.
+        let g711 = cdr::RtpLeg {
+            payload: Some(0),
+            ..leg_stub()
+        };
+        let html = render_audio_players("/app", 42, &g711, &g711);
+        assert!(
+            html.contains("/app/cdr/42/audio.wav?leg=a"),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("/app/cdr/42/audio.wav?leg=b"),
+            "got: {html}"
+        );
+        // And at the root the path is bare.
+        let html = render_audio_players("", 42, &g711, &g711);
+        assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
+        assert!(!html.contains("//cdr/42"), "got: {html}");
+    }
+
+    #[test]
     fn audio_player_only_renders_for_g711_legs() {
         // A leg whose codec is not G.711 must get NO player -- a
         // button that can never work is worse than no button. The
@@ -2981,17 +3055,17 @@ mod sip_render_tests {
         };
 
         // Both legs G.711 -> a player for each.
-        let html = render_audio_players(42, &g711, &g711);
+        let html = render_audio_players("", 42, &g711, &g711);
         assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
         assert!(html.contains("/cdr/42/audio.wav?leg=b"), "got: {html}");
 
         // One leg G.711, one not -> only the G.711 leg gets a player.
-        let html = render_audio_players(42, &g711, &opus);
+        let html = render_audio_players("", 42, &g711, &opus);
         assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
         assert!(!html.contains("/cdr/42/audio.wav?leg=b"), "got: {html}");
 
         // Neither leg G.711 -> no player row at all.
-        let html = render_audio_players(42, &opus, &opus);
+        let html = render_audio_players("", 42, &opus, &opus);
         assert_eq!(html, "", "no player row expected, got: {html}");
     }
 
@@ -3005,7 +3079,7 @@ mod sip_render_tests {
             payload: Some(8), // PCMA
             ..leg_stub()
         };
-        let html = render_audio_players(7, &g711, &g711);
+        let html = render_audio_players("", 7, &g711, &g711);
         assert!(
             html.contains("onerror="),
             "the player must hide itself on a failed load; got: {html}"

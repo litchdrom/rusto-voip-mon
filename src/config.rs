@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use chrono::FixedOffset;
 
+use crate::paths::BasePath;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: String,
@@ -45,9 +47,33 @@ pub struct Config {
     /// query, etc.) is allowed to run before the client gets a 504 and
     /// the connection is released back to the pool. 0 disables the cap.
     pub query_timeout_secs: u64,
+    /// URL path prefix the app is served under, e.g. `/app` when it
+    /// sits behind a reverse proxy that maps `https://host/app/` onto
+    /// it. Empty (the default) means "served at the root".
+    ///
+    /// Set via `BASE_PATH`. Every generated URL carries it — links,
+    /// form actions, asset hrefs, `fetch()` targets and redirect
+    /// `Location:` headers — and the router only answers under it.
+    pub base_path: BasePath,
 }
 
 impl Config {
+    /// `Path=` attribute for the session cookie.
+    ///
+    /// Scoped to the app's own prefix so two apps on the same host
+    /// don't fight over the cookie name, and so the session isn't
+    /// sent to unrelated paths on the same origin. At the root the
+    /// path stays `/` — the historical behaviour.
+    pub fn cookie_path(&self) -> String {
+        if self.base_path.is_root() {
+            "/".to_string()
+        } else {
+            // The prefix never has a trailing slash, so it is already
+            // a valid cookie Path value.
+            self.base_path.as_str().to_string()
+        }
+    }
+
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             listen: std::env::var("LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
@@ -66,6 +92,9 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse::<i32>().ok())
                 .unwrap_or(0),
+            base_path: BasePath::parse(
+                &std::env::var("BASE_PATH").unwrap_or_default(),
+            ),
             db_tz_offset_secs: std::env::var("APP_DB_TZ_OFFSET_SECS")
                 .ok()
                 .and_then(|v| v.parse::<i32>().ok())

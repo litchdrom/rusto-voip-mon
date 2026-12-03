@@ -16,6 +16,7 @@ mod config;
 mod db;
 mod error;
 mod middleware;
+mod paths;
 mod routes;
 mod sensors;
 mod state;
@@ -76,7 +77,11 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let config = Arc::new(Config::from_env()?);
-    tracing::info!(listen = %config.listen, "config loaded");
+    tracing::info!(
+        listen = %config.listen,
+        base_path = %config.base_path.as_str(),
+        "config loaded"
+    );
 
     let pool = db::create_pool(&config.database_url).await?;
     tracing::info!("connected to MySQL");
@@ -94,6 +99,24 @@ async fn main() -> anyhow::Result<()> {
         ip_shape: std::sync::Arc::new(ip_shape),
     };
 
+    let app = build_router(&config, state);
+
+    let addr = SocketAddr::from_str(&config.listen)
+        .map_err(|e| anyhow::anyhow!("invalid LISTEN address {:?}: {}", config.listen, e))?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("listening on http://{}", addr);
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+/// Build the HTTP router.
+///
+/// Split out of `main` so the base-path mounting can be tested
+/// against a real server: the prefix handling is a set of ordering
+/// and layering decisions (nest → strip → re-prefix) that only show
+/// their bugs at runtime.
+fn build_router(config: &Config, state: AppState) -> Router {
     // Routes that require an authenticated session.
     let protected = Router::new()
         .route("/", get(routes::cdr::cdr_list))
@@ -174,18 +197,261 @@ async fn main() -> anyhow::Result<()> {
         // resolve `Authorization: Bearer …` without needing AppState in
         // its FromRequestParts bound.
         .layer(Extension(state.tokens.clone()))
+        // The base path, as a request extension, so middleware and
+        // handlers can build prefixed URLs without depending on the
+        // router's state type.
+        .layer(Extension(config.base_path.clone()))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
-    let addr = SocketAddr::from_str(&config.listen)
-        .map_err(|e| anyhow::anyhow!("invalid LISTEN address {:?}: {}", config.listen, e))?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("listening on http://{}", addr);
-    axum::serve(listener, app).await?;
+    // Mount under the configured path prefix (empty = the root).
+    //
+    // `nest` strips the prefix before the inner router sees the
+    // request, so the inner routes stay written as `/login`,
+    // `/cdr/:id` and friends. `OriginalUri` (used by the auth
+    // middleware) restores the full prefixed path when a redirect
+    // needs to bounce the operator back to where they were.
+    //
+    // The prefix is nested WITH a trailing slash. axum's `nest` maps
+    // the inner "/" onto the prefix itself, so `nest("/app", ...)`
+    // would answer `/app` and 404 on `/app/` — but the app's own
+    // links generate `/app/` (the prefix plus a slash), and a
+    // trailing slash is what a directory-style mount should serve.
+    // Nesting under `/app/` flips that: `/app/` answers, `/app`
+    // gets an explicit redirect below.
+    let base = config.base_path.clone();
+    let app = if base.is_root() {
+        app
+    } else {
+        let prefix = base.as_str().to_string();
+        let with_slash = format!("{prefix}/");
+        let redirect_to = with_slash.clone();
+        Router::new()
+            // The bare prefix, with no trailing slash, redirects to
+            // the canonical form. A 307 keeps the method intact.
+            .route(
+                &prefix,
+                get(move || {
+                    let target = redirect_to.clone();
+                    async move { axum::response::Redirect::temporary(&target) }
+                }),
+            )
+            .nest(&with_slash, app)
+    };
 
-    Ok(())
+    app
 }
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+#[cfg(test)]
+mod tests {
+    //! Live HTTP tests for the path-prefix mounting.
+    //!
+    //! These exercise the real server over a real socket rather than
+    //! the router's internals, because the prefix handling depends on
+    //! three things that only interact at runtime:
+    //!
+    //!   1. `Router::nest` strips the prefix before the inner router
+    //!      sees the request.
+    //!   2. `OriginalUri` restores the full prefixed path for the
+    //!      auth middleware's `next` parameter.
+    //!   3. The `Extension<BasePath>` layer must sit OUTSIDE the
+    //!      `route_layer` middleware, or the middleware cannot
+    //!      extract it and every protected page 500s.
+    //!
+    //! The pool is created lazily, so no MySQL is needed: the paths
+    //! exercised here either never touch the DB (`/healthz`,
+    //! `/static/...`) or are rejected by the auth middleware before
+    //! the handler runs (`/cdr/...` with no session cookie).
+
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// A state whose pool never connects. Nothing in these tests
+    /// reaches the DB.
+    fn test_state(config: Config) -> AppState {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://user:pass@127.0.0.1:1/none")
+            .expect("lazy pool");
+        AppState {
+            config: std::sync::Arc::new(config),
+            pool,
+            tokens: std::sync::Arc::new(crate::auth::token::TokenStore::new()),
+            ip_shape: std::sync::Arc::new(crate::db::IpColumnShape::LegacyInt),
+        }
+    }
+
+    fn test_config(base_path: &str) -> Config {
+        Config {
+            listen: "127.0.0.1:0".to_string(),
+            database_url: "mysql://user:pass@127.0.0.1:1/none".to_string(),
+            pcap_dir: std::path::PathBuf::from("/tmp"),
+            cookie_secret: "test-secret".to_string(),
+            csv_export_limit: 10_000,
+            tz_offset_secs: 0,
+            db_tz_offset_secs: 0,
+            query_timeout_secs: 30,
+            base_path: crate::paths::BasePath::parse(base_path),
+        }
+    }
+
+    /// Start the app on an ephemeral port and return it.
+    async fn spawn(config: Config) -> u16 {
+        let app = build_router(&config, test_state(config.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    /// A raw HTTP GET — returns (status line, headers+body).
+    async fn http_get(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn prefix_mounts_the_app_under_the_prefix() {
+        let port = spawn(test_config("/app")).await;
+
+        // The home page answers at the prefix with a trailing slash.
+        let resp = http_get(port, "/app/").await;
+        assert!(
+            !resp.starts_with("HTTP/1.1 404"),
+            "expected the home page to be served at /app/, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+
+        // Inside the prefix: the health check answers.
+        let resp = http_get(port, "/app/healthz").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "expected 200 for /app/healthz, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+
+        // Outside the prefix: nothing is mounted there, so the proxy
+        // host does not expose a second, broken copy of the app.
+        let resp = http_get(port, "/healthz").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for /healthz, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+    }
+
+    #[tokio::test]
+    async fn static_assets_are_served_under_the_prefix() {
+        let port = spawn(test_config("/app")).await;
+        let resp = http_get(port, "/app/static/css/style.css").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "expected 200 for /app/static/css/style.css, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+        // And not at the root.
+        let resp = http_get(port, "/static/css/style.css").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for /static/css/style.css, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_request_redirects_to_the_prefixed_login() {
+        let port = spawn(test_config("/app")).await;
+        let resp = http_get(port, "/app/cdr/123").await;
+        // 302 to /app/login, with the original (prefixed) URL kept as
+        // the `next` parameter so the operator lands back where they
+        // were after signing in.
+        assert!(
+            resp.starts_with("HTTP/1.1 3"),
+            "expected a redirect, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+        let location = resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+            .expect("Location header")
+            .to_string();
+        assert!(
+            location.contains("/app/login"),
+            "Location must point at the prefixed login page, got: {location}"
+        );
+        assert!(
+            location.contains("next=%2Fapp%2Fcdr%2F123"),
+            "the next parameter must carry the prefixed path, got: {location}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_bare_prefix_redirects_to_the_prefix_with_a_slash() {
+        // `nest` alone leaves "/app" (no trailing slash) as a 404.
+        // The router adds an explicit redirect for it.
+        let port = spawn(test_config("/app")).await;
+        let resp = http_get(port, "/app").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 307"),
+            "expected a 307 for /app, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+        let location = resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+            .expect("Location header")
+            .to_string();
+        assert!(
+            location.contains("/app/"),
+            "expected a redirect to /app/, got: {location}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_prefix_the_app_serves_at_the_root() {
+        let port = spawn(test_config("")).await;
+
+        let resp = http_get(port, "/healthz").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "expected 200 for /healthz, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+
+        let resp = http_get(port, "/cdr/123").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 3"),
+            "expected a redirect, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+        let location = resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+            .expect("Location header")
+            .to_string();
+        assert!(
+            location.contains("/login"),
+            "expected a redirect to /login, got: {location}"
+        );
+        assert!(
+            !location.contains("/app/"),
+            "no prefix must be added at the root, got: {location}"
+        );
+    }
 }

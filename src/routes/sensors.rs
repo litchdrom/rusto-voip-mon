@@ -40,6 +40,10 @@ use crate::{
 #[derive(Template)]
 #[template(path = "sensors_list.html")]
 pub struct SensorsListTemplate {
+    /// URL path prefix the app is served under ("" at the root,
+    /// "/app" behind a path-prefixed reverse proxy). Every URL the
+    /// template emits is prefixed with it.
+    pub base_path: String,
     pub user: Option<SessionUser>,
     pub sensors: Vec<SensorListRow>,
     pub error: Option<String>,
@@ -62,6 +66,10 @@ pub struct SensorListRow {
 #[derive(Template)]
 #[template(path = "sensors_form.html")]
 pub struct SensorFormTemplate {
+    /// URL path prefix the app is served under ("" at the root,
+    /// "/app" behind a path-prefixed reverse proxy). Every URL the
+    /// template emits is prefixed with it.
+    pub base_path: String,
     pub user: Option<SessionUser>,
     pub mode: FormMode,
     pub id_sensor: u32,
@@ -163,6 +171,7 @@ pub async fn list(
         })
         .collect();
     let tmpl = SensorsListTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         sensors: rows,
         error: None,
@@ -179,6 +188,7 @@ pub async fn new_form(
     require_admin(&user)?;
     let missing = missing_id_sensors(&state.pool).await?;
     let tmpl = SensorFormTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         mode: FormMode::New,
         id_sensor: 0,
@@ -245,7 +255,7 @@ pub async fn create(
         id_sensor,
         "created sensor"
     );
-    Ok(Redirect::to("/admin/sensors").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/sensors")).into_response())
 }
 
 /// `GET /admin/sensors/:id_sensor/edit` — render the edit form with
@@ -261,6 +271,7 @@ pub async fn edit_form(
         .ok_or(AppError::NotFound)?;
     let missing = missing_id_sensors(&state.pool).await?;
     let tmpl = SensorFormTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         mode: FormMode::Edit,
         id_sensor: sensor.id_sensor,
@@ -308,7 +319,7 @@ pub async fn update(
         id_sensor,
         "updated sensor"
     );
-    Ok(Redirect::to("/admin/sensors").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/sensors")).into_response())
 }
 
 /// `POST /admin/sensors/:id_sensor/delete` — hard delete. Returns
@@ -328,7 +339,7 @@ pub async fn delete(
         id_sensor,
         "deleted sensor"
     );
-    Ok(Redirect::to("/admin/sensors").into_response())
+    Ok(Redirect::to(&state.config.base_path.join("/admin/sensors")).into_response())
 }
 
 // --- Helpers -----------------------------------------------------------------
@@ -447,6 +458,7 @@ async fn render_form_with_error(
         Vec::new()
     };
     let tmpl = SensorFormTemplate {
+        base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         mode,
         id_sensor,
