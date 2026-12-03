@@ -50,6 +50,12 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     form is what the JS frontend uses.
 - **Full HTTP API** documented in [`docs/API.md`](docs/API.md) — one curl
   example per endpoint, status-code table, "zero to API call" quickstart
+- **Operator guide** — [`docs/operator-guide.html`](docs/operator-guide.html)
+  is a picture-by-picture walkthrough for the people who use the tool day to
+  day: sign in, pick the day, filter by source IP, export the CSV, download
+  the pcaps for Wireshark. One self-contained HTML file with the screenshots
+  inside — open it in any browser, or print it to PDF. The same pictures are
+  in [`docs/images/`](docs/images/) if you want to drop them into a wiki.
 
 ## Quick start
 
