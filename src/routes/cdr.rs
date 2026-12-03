@@ -856,12 +856,18 @@ pub async fn cdr_detail(
         } else {
             html_escape(&cdr.reason)
         };
+        let q850 = cdr.reason_q850_text.as_str();
+        let sip = cdr.reason_sip_text.as_str();
+        // Skip VoIPmonitor's "<n> (text missing)" placeholders — they
+        // would only repeat the numeric cause.
+        let q850_real = !q850.is_empty() && !cdr::is_placeholder_reason(q850);
+        let sip_real = !sip.is_empty() && !cdr::is_placeholder_reason(sip);
         let mut details: Vec<String> = Vec::new();
-        if !cdr.reason_q850_text.is_empty() && cdr.reason_q850_text != cdr.reason {
-            details.push(format!("Q.850: {}", html_escape(&cdr.reason_q850_text)));
+        if q850_real && q850 != cdr.reason {
+            details.push(format!("Q.850: {}", html_escape(q850)));
         }
-        if !cdr.reason_sip_text.is_empty() {
-            details.push(format!("SIP: {}", html_escape(&cdr.reason_sip_text)));
+        if sip_real {
+            details.push(format!("SIP: {}", html_escape(sip)));
         }
         if let Some(c) = cdr.reason_q850_cause {
             details.push(format!("cause {c}"));

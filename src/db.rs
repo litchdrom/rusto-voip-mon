@@ -76,26 +76,41 @@ impl IpColumnShape {
 /// CDRs in a known shape than to refuse to boot on a transient DB
 /// blip.
 pub async fn detect_ip_column_shape(pool: &MySqlPool) -> IpColumnShape {
-    let row = sqlx::query(
-        "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS \
-          WHERE TABLE_SCHEMA = DATABASE() \
-            AND TABLE_NAME = 'cdr' \
-            AND COLUMN_NAME = 'sipcallerip' \
-          LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await;
-
-    match row {
-        Ok(Some(row)) => {
-            let data_type: Option<String> = row.try_get("DATA_TYPE").ok().flatten();
-            match data_type.as_deref() {
-                Some("varbinary") => IpColumnShape::Varbinary,
-                _ => IpColumnShape::LegacyInt,
-            }
+    // `SHOW COLUMNS` asks the server for the metadata of the exact
+    // table the app queries (the default schema of this connection).
+    // The earlier INFORMATION_SCHEMA + DATABASE() form could disagree
+    // with the table the CDR queries actually hit — a wrong schema
+    // name, a `lower_case_table_names` mismatch, a proxy that
+    // rewrites the default database — and then the probe silently
+    // reported "legacy INT" for a VARBINARY table.
+    let rows = match sqlx::query("SHOW COLUMNS FROM `cdr`").fetch_all(pool).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                error = ?e,
+                "ip column shape probe failed — assuming legacy INT UNSIGNED columns"
+            );
+            return IpColumnShape::LegacyInt;
         }
-        _ => IpColumnShape::LegacyInt,
+    };
+
+    for row in &rows {
+        let field: String = row.try_get("Field").unwrap_or_default();
+        if field.eq_ignore_ascii_case("sipcallerip") {
+            let ty: String = row.try_get("Type").unwrap_or_default();
+            // `SHOW COLUMNS` reports the full type: "varbinary(16)",
+            // "int unsigned", "int(10) unsigned", …
+            let shape = if ty.to_ascii_lowercase().contains("varbinary") {
+                IpColumnShape::Varbinary
+            } else {
+                IpColumnShape::LegacyInt
+            };
+            tracing::info!(?shape, column_type = %ty, "ip column shape detected");
+            return shape;
+        }
     }
+    tracing::warn!("`cdr` table has no `sipcallerip` column — assuming legacy INT UNSIGNED");
+    IpColumnShape::LegacyInt
 }
 
 /// Which termination-reason columns exist in the live VoIPmonitor
@@ -180,63 +195,175 @@ impl ReasonSchema {
 /// it did before the reason feature existed: the reason column shows
 /// empty and the reason filter is ignored (with a warning in the log).
 pub async fn detect_reason_schema(pool: &MySqlPool) -> ReasonSchema {
-    let rows = sqlx::query(
-        "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS \
-          WHERE TABLE_SCHEMA = DATABASE() \
-            AND ( (TABLE_NAME = 'cdr' AND COLUMN_NAME IN ( \
-                     'reason_q850_text_id', 'reason_q850_id', \
-                     'reason_sip_text_id',  'reason_sip_id',  \
-                     'reason_q850_cause',  'reason_sip_cause')) \
-               OR (TABLE_NAME = 'cdr_reason' AND COLUMN_NAME = 'reason') )",
-    )
-    .fetch_all(pool)
-    .await;
+    // Ask the live tables for their columns. `SHOW COLUMNS` reads the
+    // metadata of exactly the table the app queries — the default
+    // schema of this connection — so the probe cannot disagree with
+    // what the CDR queries actually hit (the old
+    // INFORMATION_SCHEMA + DATABASE() form could, and did: it
+    // reported "no reason columns" on installs that plainly have
+    // them, which silently blanked the whole reason column).
+    let cdr_cols = show_column_names(pool, "cdr").await;
+    let lookup_cols = show_column_names(pool, "cdr_reason").await;
 
-    let rows = match rows {
-        Ok(r) => r,
-        Err(e) => {
+    let cdr_cols = match cdr_cols {
+        Some(c) => c,
+        None => {
             tracing::warn!(
-                error = ?e,
-                "reason schema probe failed — reason column and reason filter disabled"
+                "could not read the `cdr` table metadata — reason column and reason filter disabled"
             );
             return ReasonSchema::UNSUPPORTED;
         }
     };
 
-    let mut q850_text_id_col: Option<&'static str> = None;
-    let mut sip_text_id_col: Option<&'static str> = None;
-    let mut q850_cause = false;
-    let mut sip_cause = false;
-    let mut lookup = false;
+    let has = |cols: &[String], name: &str| cols.iter().any(|c| c.eq_ignore_ascii_case(name));
 
-    for row in &rows {
-        let table: String = row.try_get("TABLE_NAME").unwrap_or_default();
-        let column: String = row.try_get("COLUMN_NAME").unwrap_or_default();
-        match (table.as_str(), column.as_str()) {
-            ("cdr", "reason_q850_text_id") => q850_text_id_col = Some("reason_q850_text_id"),
-            ("cdr", "reason_q850_id") => q850_text_id_col = Some("reason_q850_id"),
-            ("cdr", "reason_sip_text_id") => sip_text_id_col = Some("reason_sip_text_id"),
-            ("cdr", "reason_sip_id") => sip_text_id_col = Some("reason_sip_id"),
-            ("cdr", "reason_q850_cause") => q850_cause = true,
-            ("cdr", "reason_sip_cause") => sip_cause = true,
-            ("cdr_reason", "reason") => lookup = true,
-            _ => {}
-        }
-    }
+    // Classic mode names the FK columns `reason_*_text_id`; the
+    // codebook mode renames them `reason_*_id`. Take whichever the
+    // live table has.
+    let q850_text_id_col: Option<&'static str> = if has(&cdr_cols, "reason_q850_text_id") {
+        Some("reason_q850_text_id")
+    } else if has(&cdr_cols, "reason_q850_id") {
+        Some("reason_q850_id")
+    } else {
+        None
+    };
+    let sip_text_id_col: Option<&'static str> = if has(&cdr_cols, "reason_sip_text_id") {
+        Some("reason_sip_text_id")
+    } else if has(&cdr_cols, "reason_sip_id") {
+        Some("reason_sip_id")
+    } else {
+        None
+    };
+    let q850_cause = has(&cdr_cols, "reason_q850_cause");
+    let sip_cause = has(&cdr_cols, "reason_sip_cause");
+    // The lookup table is only usable when we can actually read its
+    // text column — `SHOW COLUMNS` fails when the DB user has no
+    // privilege on it, which is exactly the case we want to detect.
+    let lookup = lookup_cols
+        .as_ref()
+        .map(|c| has(c, "reason"))
+        .unwrap_or(false);
 
-    let schema = ReasonSchema {
+    let mut schema = ReasonSchema {
         q850_text_id_col,
         sip_text_id_col,
         q850_cause,
         sip_cause,
         lookup,
     };
+
+    // Validate the detected shape against the live table: run one row
+    // through the exact SQL the CDR queries will use. An unknown
+    // column or a denied SELECT on `cdr_reason` surfaces here — at
+    // boot — instead of turning every CDR query into a 500 later.
+    schema = validate_reason_schema(pool, schema).await;
+
     tracing::info!(
         ?schema,
+        cdr_columns = cdr_cols.len(),
+        cdr_reason_columns = lookup_cols.as_ref().map(|c| c.len()).unwrap_or(0),
         text = schema.supports_text(),
         cause = schema.supports_cause(),
         "reason schema detected"
     );
+    if !schema.supports_any() {
+        tracing::warn!(
+            "no termination-reason columns found in the live `cdr` table — \
+             the reason column stays empty and the reason filter is ignored. \
+             VoIPmonitor only writes them when `cdr_reason_string_enable = yes`."
+        );
+    }
+    schema
+}
+
+/// Read the column names of one table via `SHOW COLUMNS FROM`.
+///
+/// `None` when the table does not exist or the DB user may not see
+/// it (the metadata query is refused).
+async fn show_column_names(pool: &MySqlPool, table: &str) -> Option<Vec<String>> {
+    // Backtick-escape the table name — it comes from our own code,
+    // but the escape keeps the helper safe for any future caller.
+    let sql = format!("SHOW COLUMNS FROM `{}`", table.replace('`', "``"));
+    match sqlx::query(&sql).fetch_all(pool).await {
+        Ok(rows) => {
+            let mut names = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Ok(field) = row.try_get::<String, _>("Field") {
+                    names.push(field);
+                }
+            }
+            Some(names)
+        }
+        Err(e) => {
+            tracing::warn!(table, error = ?e, "SHOW COLUMNS failed");
+            None
+        }
+    }
+}
+
+/// Run one row through the detected reason shape to make sure it
+/// really works against the live database.
+///
+/// Two independent checks, because they can fail independently:
+///
+///   * the numeric cause column on `cdr` — "Unknown column" if the
+///     probe was wrong about the table;
+///   * the join against `cdr_reason` — fails when the table is
+///     missing, when the DB user has no SELECT grant on it, or when
+///     the FK column name is not what we think it is.
+///
+/// Each failure degrades only the part it affects: a broken lookup
+/// join still leaves the numeric cause usable.
+async fn validate_reason_schema(pool: &MySqlPool, schema: ReasonSchema) -> ReasonSchema {
+    let mut schema = schema;
+
+    if schema.q850_cause {
+        let sql = "SELECT cdr.reason_q850_cause FROM cdr LIMIT 1";
+        if let Err(e) = sqlx::query(sql).fetch_all(pool).await {
+            tracing::warn!(
+                error = ?e,
+                "`cdr.reason_q850_cause` is not readable — the numeric reason cause is disabled"
+            );
+            schema.q850_cause = false;
+        }
+    }
+    if schema.sip_cause {
+        let sql = "SELECT cdr.reason_sip_cause FROM cdr LIMIT 1";
+        if let Err(e) = sqlx::query(sql).fetch_all(pool).await {
+            tracing::warn!(
+                error = ?e,
+                "`cdr.reason_sip_cause` is not readable — the numeric SIP cause is disabled"
+            );
+            schema.sip_cause = false;
+        }
+    }
+
+    // The text lookup needs both the FK column and the lookup table.
+    if let Some(col) = schema.q850_text_id_col {
+        if schema.lookup {
+            let sql = format!(
+                "SELECT rq.reason FROM cdr \
+                   LEFT JOIN cdr_reason rq ON rq.ID = cdr.`{col}` LIMIT 1"
+            );
+            if let Err(e) = sqlx::query(&sql).fetch_all(pool).await {
+                tracing::warn!(
+                    error = ?e,
+                    "the `cdr_reason` lookup is not usable — the reason text is disabled \
+                     (the numeric cause still works)"
+                );
+                schema.q850_text_id_col = None;
+                schema.sip_text_id_col = None;
+                schema.lookup = false;
+            }
+        } else {
+            // No lookup table → no text, but the FK column is still
+            // there; drop it so the SELECT doesn't reference a table
+            // we can't read.
+            schema.q850_text_id_col = None;
+            schema.sip_text_id_col = None;
+        }
+    }
+
     schema
 }
 

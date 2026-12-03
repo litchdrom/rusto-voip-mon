@@ -352,6 +352,21 @@ pub struct CdrSummary {
     pub rtp_b: RtpLeg,
 }
 
+/// True when a stored reason text is VoIPmonitor's placeholder for a
+/// cause it has no localized description for — the lookup table holds
+/// `"16 (text missing)"` in that case.
+///
+/// The sniffer creates the lookup row from the numeric cause when it
+/// cannot resolve a description, so the string carries no information
+/// beyond the number in front of it.
+pub fn is_placeholder_reason(s: &str) -> bool {
+    let t = s.trim();
+    match t.strip_suffix("(text missing)") {
+        Some(head) => head.trim().parse::<i32>().is_ok(),
+        None => false,
+    }
+}
+
 /// Display strings for a per-leg bundle. Built lazily in the
 /// `From<CdrRow>` so the template doesn't have to know about the
 /// underlying mult-10 / mult-1000 scaling.
@@ -560,19 +575,31 @@ impl CdrSummary {
         let reason_q850_cause = row.reason_q850_cause;
         let reason_sip_cause = row.reason_sip_cause;
         // One string for the list column: the Q.850 text when the
-        // sniffer recorded one, else the SIP-protocol text, else the
-        // bare numeric cause — "16" still tells an operator "normal
-        // clearing" even when the lookup text is missing.
-        let reason = if !reason_q850_text.is_empty() {
+        // sniffer recorded a real one, else the SIP-protocol text, else
+        // the bare numeric cause — "16" still tells an operator
+        // "normal clearing" even when the lookup text is missing.
+        //
+        // VoIPmonitor's lookup table is often full of placeholders for
+        // the causes it has no localized text for ("16 (text missing)").
+        // Those carry no information beyond the number in front of
+        // them, so they are treated as "no text" here and the numeric
+        // cause is shown instead.
+        let q850_real = !reason_q850_text.is_empty() && !is_placeholder_reason(&reason_q850_text);
+        let sip_real = !reason_sip_text.is_empty() && !is_placeholder_reason(&reason_sip_text);
+        let reason = if q850_real {
             reason_q850_text.clone()
-        } else if !reason_sip_text.is_empty() {
+        } else if sip_real {
             reason_sip_text.clone()
         } else if let Some(c) = reason_q850_cause {
             c.to_string()
         } else if let Some(c) = reason_sip_cause {
             c.to_string()
+        } else if !reason_q850_text.is_empty() {
+            // Only a placeholder and no numeric cause to fall back on
+            // — show it as stored rather than nothing.
+            reason_q850_text.clone()
         } else {
-            String::new()
+            reason_sip_text.clone()
         };
         Self {
             id: row.id,
@@ -1595,6 +1622,21 @@ impl NormalizedFilters {
                     }
                     frag.push_str("rs.reason LIKE ?");
                     frag_binds.push(FilterBind::Str(format!("%{p}%")));
+                }
+                // A purely numeric pattern is almost always a Q.850
+                // cause code ("?reason=16"). Match the numeric column
+                // too, so the operator doesn't have to know which of
+                // the two filters to use — and so the filter still
+                // works on installs whose lookup text is the
+                // "<n> (text missing)" placeholder.
+                if let Ok(code) = p.trim().parse::<i32>() {
+                    if schema.supports_cause() {
+                        if !frag_binds.is_empty() {
+                            frag.push_str(" OR ");
+                        }
+                        frag.push_str("cdr.reason_q850_cause = ?");
+                        frag_binds.push(FilterBind::I32(code));
+                    }
                 }
                 frag.push(')');
                 frags.push(frag);
@@ -2813,6 +2855,64 @@ mod reason_tests {
             Some("COALESCE(rq.reason, rs.reason)")
         );
         assert_eq!(reason_text_expr(&ReasonSchema::UNSUPPORTED), None);
+    }
+
+    /// VoIPmonitor's lookup table stores "<n> (text missing)" for the
+    /// causes it has no localized text for. The marker carries no
+    /// information beyond the number, so the display falls back to the
+    /// numeric cause.
+    #[test]
+    fn placeholder_reason_text_falls_back_to_the_numeric_cause() {
+        let row = mk_row_with_reason(Some("16 (text missing)"), None, Some(16));
+        let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
+        assert_eq!(s.reason, "16");
+        // The raw text is preserved for the detail page / CSV.
+        assert_eq!(s.reason_q850_text, "16 (text missing)");
+    }
+
+    /// A real reason text is shown as-is.
+    #[test]
+    fn real_reason_text_is_shown_unchanged() {
+        let row = mk_row_with_reason(Some("NORMAL_CLEARING"), None, Some(16));
+        let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
+        assert_eq!(s.reason, "NORMAL_CLEARING");
+    }
+
+    /// The placeholder detector only accepts the numeric form.
+    #[test]
+    fn placeholder_detector_is_strict() {
+        assert!(is_placeholder_reason("16 (text missing)"));
+        assert!(is_placeholder_reason("  127 (text missing)  "));
+        assert!(!is_placeholder_reason("NORMAL_CLEARING"));
+        assert!(!is_placeholder_reason("(text missing)"));
+        assert!(!is_placeholder_reason(""));
+    }
+
+    /// A numeric reason pattern also matches the numeric cause
+    /// column, so `?reason=16` finds the calls whose lookup text is
+    /// the placeholder.
+    #[test]
+    fn numeric_reason_pattern_also_matches_the_cause_column() {
+        let (sql, binds) = filters_with_reason(vec!["16"], vec![])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(
+            sql,
+            "WHERE (rq.reason LIKE ? OR rs.reason LIKE ? OR cdr.reason_q850_cause = ?)"
+        );
+        let got: Vec<&FilterBind> = binds.iter().collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], &FilterBind::Str("%16%".into()));
+        assert_eq!(got[1], &FilterBind::Str("%16%".into()));
+        assert_eq!(got[2], &FilterBind::I32(16));
+    }
+
+    /// A non-numeric pattern does not add the cause clause.
+    #[test]
+    fn text_reason_pattern_does_not_match_the_cause_column() {
+        let (sql, binds) = filters_with_reason(vec!["busy"], vec![])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(sql, "WHERE (rq.reason LIKE ? OR rs.reason LIKE ?)");
+        assert_eq!(binds.len(), 2);
     }
 
     /// `CdrSummary::from_row` picks the Q.850 text for the display

@@ -247,8 +247,15 @@ Two filters, both multi-value:
 
 | Param | Semantics |
 |---|---|
-| `reason` | free text, case-insensitive substring, OR-ed across values; each value is matched against the Q.850 reason text **and** the SIP-protocol reason text |
+| `reason` | free text, case-insensitive substring, OR-ed across values; each value is matched against the Q.850 reason text **and** the SIP-protocol reason text. A purely numeric value (`reason=16`) also matches the numeric Q.850 cause. |
 | `reason_cause` | numeric Q.850 cause codes, exact match |
+
+Note on the lookup table: VoIPmonitor's `cdr_reason` often holds
+`"16 (text missing)"` for the causes it has no localized text for, and
+the same cause can point at several lookup rows. The app therefore
+shows the **numeric cause** in the reason column when the stored text
+is such a placeholder, and `?reason_cause=16` (exact match on
+`cdr.reason_q850_cause`) is the reliable filter on those installs.
 
 ```bash
 # Calls that ended "busy" — any reason whose text contains "busy"
