@@ -46,6 +46,13 @@ the `Location:` header of every redirect points inside the prefix
 (`/app/login`, not `/login`). The API's own paths are unchanged
 otherwise — the prefix is purely a mount point.
 
+The reverse proxy has to forward the prefix **unstripped**: the app
+is mounted at `/app/` and answers nothing outside that mount, so
+`/app/cdr/3407244` must arrive as `/app/cdr/3407244`. A request that
+arrives outside the mount gets a 404 that names the mount and the
+proxy line to use. See "Behind a reverse proxy (path prefix)" in the
+README for the Apache and nginx configs.
+
 ---
 
 ## Health

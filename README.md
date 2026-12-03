@@ -155,9 +155,22 @@ broken copy of the app.
 
     # The app needs to know its prefix so it can build correct URLs.
     ProxyPreserveHost On
-    ProxyPass        /app/ http://127.0.0.1:8080/
-    ProxyPassReverse /app/ http://127.0.0.1:8080/
+
+    # The prefix is mirrored on both sides: Apache replaces the
+    # matched local path ("/app") with the path of the proxy URL
+    # ("/app"), so the backend still sees /app/... .
+    ProxyPass        /app http://127.0.0.1:8080/app
+    ProxyPassReverse /app http://127.0.0.1:8080/app
 </VirtualHost>
+```
+
+or, scoped to just this path:
+
+```apache
+<Location "/app">
+    ProxyPass        http://127.0.0.1:8080/app
+    ProxyPassReverse http://127.0.0.1:8080/app
+</Location>
 ```
 
 and in the app's environment:
@@ -166,9 +179,13 @@ and in the app's environment:
 BASE_PATH=/app
 ```
 
-The proxy strips the prefix before forwarding, so the backend still
-sees `/login`, `/cdr/123` and friends — the inner routes are
-unchanged.
+**The prefix must arrive unstripped.** `BASE_PATH=/app` mounts the
+app's router at `/app/`, and it answers nothing outside that mount,
+so the proxy has to forward `/app/cdr/123` as `/app/cdr/123`. If the
+proxy strips `/app` on the way in, the app receives `/cdr/123`, finds
+no route for it and answers 404: the proxy log shows a request, the
+browser shows "Not Found", and it looks like nothing reached the app
+at all.
 
 **Static assets.** `style.css` and `app.js` are served by the app
 itself from the `static/` directory next to the binary, under the
@@ -184,11 +201,17 @@ either spelling works.
 **The session cookie** is scoped to the prefix (`Path=/app`), so two
 apps on the same host don't fight over the cookie name.
 
-**Don't strip the prefix twice.** `ProxyPass /app/ http://127.0.0.1:8080/`
-(the trailing slash on both sides) strips `/app`. If you instead use
-`ProxyPass /app http://127.0.0.1:8080/app`, the prefix is passed
-through and the backend still sees `/app/...` — that also works, and
-`BASE_PATH` stays the same either way.
+**Why the prefix is mirrored.** Apache replaces the matched local
+path with the path of the `ProxyPass` URL. With
+`ProxyPass /app/ http://127.0.0.1:8080/` the trailing slashes strip
+`/app` and the backend sees `/cdr/123`, which the app — mounted at
+`/app/` — does not route. With `ProxyPass /app http://127.0.0.1:8080/app`
+the prefix is replaced by itself, so the backend sees `/app/cdr/123`.
+
+Keep the slashes consistent: the local path and the proxy URL's path
+must either both end with `/` or both not. Mixing them gives the
+backend `//cdr/123` (doubled slash) or a merged host and path
+(`http://127.0.0.1:8080cdr/123`), and neither reaches the app.
 
 **Don't use `ProxyPassReverse` alone.** It only rewrites `Location:`
 headers that carry the backend's host:port. This app emits relative
@@ -199,15 +222,41 @@ without `BASE_PATH` the redirect would send the browser to
 ### nginx
 
 ```nginx
+location = /app {
+    return 301 /app/;
+}
+
 location /app/ {
-    proxy_pass http://127.0.0.1:8080/;
+    # No URI on proxy_pass: the original request URI is passed through
+    # unchanged, so the backend sees /app/... .
+    proxy_pass http://127.0.0.1:8080;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
-plus `BASE_PATH=/app` in the app's environment.
+plus `BASE_PATH=/app` in the app's environment. With
+`proxy_pass http://127.0.0.1:8080/;` — a URI — nginx strips the
+`/app/` prefix and the backend sees `/cdr/123`, the same breakage as
+Apache.
+
+### Check it end to end
+
+```bash
+# straight at the app - must answer 200 "ok"
+curl -i http://127.0.0.1:8080/app/healthz
+
+# through the proxy - must answer the same
+curl -i https://voip.example.com/app/healthz
+
+# and a real page must come back with the prefix intact
+curl -i https://voip.example.com/app/cdr/123
+```
+
+If the first one answers 404, the app was started without
+`BASE_PATH=/app` (or with a different prefix). If the first answers
+200 and the second does not, the proxy is not forwarding `/app/...`.
 
 ### Without a prefix
 

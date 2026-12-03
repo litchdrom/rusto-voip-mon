@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     middleware as axum_middleware,
+    response::IntoResponse,
     routing::{get, post},
     Extension, Router,
 };
@@ -25,6 +26,7 @@ mod users;
 use crate::auth::session::CookieSecret;
 use crate::config::Config;
 use crate::middleware::require_login;
+use crate::paths::BasePath;
 use crate::state::AppState;
 
 /// Build identity baked into the binary at compile time via vergen.
@@ -226,6 +228,7 @@ fn build_router(config: &Config, state: AppState) -> Router {
         let prefix = base.as_str().to_string();
         let with_slash = format!("{prefix}/");
         let redirect_to = with_slash.clone();
+        let fallback_base = base.clone();
         Router::new()
             // The bare prefix, with no trailing slash, redirects to
             // the canonical form. A 307 keeps the method intact.
@@ -237,6 +240,14 @@ fn build_router(config: &Config, state: AppState) -> Router {
                 }),
             )
             .nest(&with_slash, app)
+            // A request that arrives OUTSIDE the mount is almost
+            // always a reverse proxy that stripped the prefix.
+            // Say so, instead of axum's blank 404 - "nothing reached
+            // the app" is a miserable thing to debug from a browser.
+            .fallback(move |req: axum::extract::Request| {
+                let base = fallback_base.clone();
+                async move { mount_mismatch_response(&base, req.uri().path()) }
+            })
     };
 
     app
@@ -244,6 +255,52 @@ fn build_router(config: &Config, state: AppState) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// The 404 body for a request that arrived outside the mount prefix.
+///
+/// The usual cause is a reverse proxy that strips the prefix before
+/// forwarding, or a `BASE_PATH` that doesn't match the proxy's
+/// prefix. From the browser that is indistinguishable from the app
+/// not running at all, so the body names the mount and the fix.
+fn mount_mismatch_response(base: &BasePath, path: &str) -> axum::response::Response {
+    let prefix = base.as_str();
+    let mounted = base.join("/");
+
+    // A path that IS under the mount simply doesn't exist - no hint
+    // needed, and the hint would be wrong.
+    let under_mount = match path.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    };
+
+    let body = if under_mount {
+        format!("404 - not found: {path}\n")
+    } else {
+        format!(
+            "404 - this app is mounted at {mounted}\n\
+             \n\
+             The request path {path} is outside the mount, so no route matched it.\n\
+             If a reverse proxy sits in front of this app, it is most likely\n\
+             stripping the prefix before forwarding. Forward the path unstripped:\n\
+             \n\
+             \x20 Apache:  ProxyPass {prefix} http://127.0.0.1:8080{prefix}\n\
+             \x20 nginx:   proxy_pass http://127.0.0.1:8080;   (no URI, so the URI passes through)\n\
+             \n\
+             Or start the app without BASE_PATH - but then it only answers at the\n\
+             root, and the proxy has to strip the prefix instead.\n",
+            mounted = mounted,
+            path = path,
+            prefix = prefix,
+        )
+    };
+
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -353,6 +410,46 @@ mod tests {
             resp.starts_with("HTTP/1.1 404"),
             "expected 404 for /healthz, got:\n{}",
             resp.lines().next().unwrap_or("")
+        );
+    }
+
+    #[tokio::test]
+    async fn request_outside_the_mount_says_where_the_app_lives() {
+        let port = spawn(test_config("/app")).await;
+
+        // A proxy that strips the prefix forwards /cdr/123 instead of
+        // /app/cdr/123. The app must name its mount, not return a
+        // blank 404 - "nothing reached the app" is the symptom this
+        // exists to kill.
+        let resp = http_get(port, "/cdr/123").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for /cdr/123, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+        assert!(
+            resp.contains("mounted at /app/"),
+            "expected the mount hint in the body, got:\n{}",
+            resp
+        );
+        assert!(
+            resp.contains("/cdr/123"),
+            "expected the request path in the body, got:\n{}",
+            resp
+        );
+
+        // A page that is genuinely missing under the mount stays a
+        // plain 404 - no misleading "outside the mount" hint.
+        let resp = http_get(port, "/app/no-such-page").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for /app/no-such-page, got:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+        assert!(
+            !resp.contains("outside the mount"),
+            "did not expect a mount hint for an in-mount path, got:\n{}",
+            resp
         );
     }
 
