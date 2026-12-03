@@ -706,6 +706,7 @@ async fn resolve_batch_ids(
             batch_max(state),
             *state.ip_shape,
             state.config.db_tz_offset_secs,
+            &state.reason_schema,
         )
         .await?
     } else {
@@ -775,6 +776,7 @@ async fn build_batch_zip_response(
             &cdr_ids,
             tz,
             state.config.db_tz_offset_secs,
+            &state.reason_schema,
         )
         .await
         {
@@ -945,7 +947,7 @@ fn build_cdrs_csv(
     );
     let _ = writeln!(
         out,
-        "id,calldate,callend,duration_sec,caller,called,src_ip,dst_ip,last_sip,mos,id_sensor"
+        "id,calldate,callend,duration_sec,caller,called,src_ip,dst_ip,last_sip,reason,reason_q850_cause,mos,id_sensor"
     );
     for &cdr_id in cdr_ids {
         let row = match metadata.get(&cdr_id) {
@@ -953,7 +955,7 @@ fn build_cdrs_csv(
             None => {
                 let _ = writeln!(
                     out,
-                    "{cdr_id},,,,,,,,,(metadata missing)"
+                    "{cdr_id},,,,,,,,,,,(metadata missing)"
                 );
                 continue;
             }
@@ -962,7 +964,7 @@ fn build_cdrs_csv(
         let callend = row.callend.format("%Y-%m-%d %H:%M:%S").to_string();
         let _ = writeln!(
             out,
-            "{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}",
             row.id,
             calldate,
             callend,
@@ -972,6 +974,8 @@ fn build_cdrs_csv(
             row.src_ip_str,
             row.dst_ip_str,
             row.last_sip_response_num.unwrap_or(0),
+            csv_escape_text(&row.reason),
+            row.reason_q850_cause.unwrap_or(0),
             if row.mos_str.is_empty() { String::new() } else { row.mos_str.clone() },
             row.id_sensor.unwrap_or(0),
         );
@@ -983,11 +987,19 @@ fn build_cdrs_csv(
 /// comma / quote / newline; double-up any embedded quotes. Same shape
 /// as the CSV exporter's `csv_field` helper.
 fn csv_escape(s: &Option<String>) -> String {
-    let Some(v) = s else { return String::new() };
-    if v.contains(',') || v.contains('"') || v.contains('\n') {
-        format!("\"{}\"", v.replace('"', "\"\""))
+    match s {
+        Some(v) => csv_escape_text(v),
+        None => String::new(),
+    }
+}
+
+/// Same escape for a plain (always-present) string field — the
+/// termination reason, for example.
+fn csv_escape_text(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        v.clone()
+        s.to_string()
     }
 }
 
@@ -1586,6 +1598,11 @@ mod tests {
             a_lost: Some(0),
             b_lost: Some(0),
             id_sensor: Some(1),
+            reason: "Normal clearing".into(),
+            reason_q850_text: "Normal clearing".into(),
+            reason_sip_text: String::new(),
+            reason_q850_cause: Some(16),
+            reason_sip_cause: None,
             rtp_a: cdr::RtpLeg::default(),
             rtp_b: cdr::RtpLeg::default(),
         };
@@ -1599,11 +1616,11 @@ mod tests {
         assert!(lines[1].contains("UTC"));
         assert_eq!(
             lines[2],
-            "id,calldate,callend,duration_sec,caller,called,src_ip,dst_ip,last_sip,mos,id_sensor"
+            "id,calldate,callend,duration_sec,caller,called,src_ip,dst_ip,last_sip,reason,reason_q850_cause,mos,id_sensor"
         );
         // The data row uses the operator's TZ for timestamps: 14:30:00
         // UTC stored in the row renders as 21:30:00 in UTC+7.
-        assert!(text.contains("42,2026-09-25 21:30:00,2026-09-25 21:31:05,65,+49123,49199,10.0.0.1,10.0.0.2,200,4.2,1"));
+        assert!(text.contains("42,2026-09-25 21:30:00,2026-09-25 21:31:05,65,+49123,49199,10.0.0.1,10.0.0.2,200,Normal clearing,16,4.2,1"));
     }
 
     #[test]
@@ -1642,6 +1659,11 @@ mod tests {
             a_lost: None,
             b_lost: None,
             id_sensor: None,
+            reason: String::new(),
+            reason_q850_text: String::new(),
+            reason_sip_text: String::new(),
+            reason_q850_cause: None,
+            reason_sip_cause: None,
             rtp_a: cdr::RtpLeg::default(),
             rtp_b: cdr::RtpLeg::default(),
         };
@@ -1660,9 +1682,9 @@ mod tests {
         assert_eq!(
             data_lines,
             vec![
-                "3,2026-09-25 00:00:00,2026-09-25 00:01:00,0,,,,,0,,0",
-                "1,2026-09-25 00:00:00,2026-09-25 00:01:00,0,,,,,0,,0",
-                "2,2026-09-25 00:00:00,2026-09-25 00:01:00,0,,,,,0,,0",
+                "3,2026-09-25 00:00:00,2026-09-25 00:01:00,0,,,,,0,,0,,0",
+                "1,2026-09-25 00:00:00,2026-09-25 00:01:00,0,,,,,0,,0,,0",
+                "2,2026-09-25 00:00:00,2026-09-25 00:01:00,0,,,,,0,,0,,0",
             ]
         );
     }
@@ -1678,7 +1700,7 @@ mod tests {
         let metadata: HashMap<u64, cdr::CdrSummary> = HashMap::new();
         let csv = build_cdrs_csv(&metadata, &[99], utc);
         let text = std::str::from_utf8(&csv).unwrap();
-        assert!(text.contains("99,,,,,,,,,(metadata missing)"));
+        assert!(text.contains("99,,,,,,,,,,,(metadata missing)"));
     }
 
     #[test]

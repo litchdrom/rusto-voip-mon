@@ -23,6 +23,17 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   - Filters: time range, caller / called (substring **or** exact multi-value
     IN-list), source / destination IP, SIP response code, MOS range, sensor
     ID, duration
+  - **Termination reason** column — why the call ended. VoIPmonitor keeps
+    it as an FK into its `cdr_reason` lookup table
+    (`cdr.reason_q850_text_id` / `cdr.reason_sip_text_id`) plus the numeric
+    Q.850 / SIP causes. The schema is probed at boot, so the column and the
+    filters work on installs that have the reason columns and degrade
+    gracefully (empty column, ignored filter) on installs that don't.
+  - **Multi-value reason search** on `GET /` — `?reason=busy&reason=no%20answer`
+    (or one comma-joined key) matches the reason text case-insensitively
+    against both the Q.850 and the SIP-protocol reason; `?reason_cause=16,17`
+    matches the numeric Q.850 cause. The filter travels with the CSV
+    export and the "all matching" batch download.
   - Multi-page selection ("tick CDRs on pages 1–3, then download all in
     one zip"), per-operator TZ override, CSV export, distinct-value dropdowns
 - **CDR detail** (`GET /cdr/:id`) — basic fields, `cdr_next` extension,
@@ -377,6 +388,13 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     `sensors` / `sensor_stats`)
   - `<noscript>` fallbacks for every JS-only control (Apply button always
     visible, batch download, TZ apply, reset-to-today)
+  - Termination-reason column on the CDR list + detail (Q.850 / SIP reason
+    text resolved through VoIPmonitor's `cdr_reason` lookup table, numeric
+    Q.850 cause) — schema probed at boot, degrades gracefully on installs
+    without `cdr_reason_string_enable`
+  - Multi-value termination-reason search on `GET /` (`?reason=…` text
+    patterns, `?reason_cause=…` numeric Q.850 causes), carried by the CSV
+    export and the batch downloads
 - **Next**
   - Audio playback for codecs beyond G.711 (G.729 / Opus need a real
     decoder and a container the browser can play)

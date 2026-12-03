@@ -17,7 +17,7 @@ use sqlx::{FromRow, MySqlPool, Row};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::db::IpColumnShape;
+use crate::db::{IpColumnShape, ReasonSchema};
 pub mod ip;
 pub mod rtp_pcap;
 pub mod sip_pcap;
@@ -189,44 +189,111 @@ pub struct CdrRow {
     /// Source IP of leg B (the callee's side). Same purpose as
     /// `a_saddr` but for the B leg.
     pub b_saddr: Option<IpAddr>,
+    /// Termination reason, Q.850 (ISDN) text — resolved through the
+    /// `cdr_reason` lookup table from `cdr.reason_q850_text_id`
+    /// (VoIPmonitor's classic column name; the codebook mode calls it
+    /// `reason_q850_id`). `None` when the live schema has no reason
+    /// columns, when the row carries no reason, or when the FK points
+    /// at a lookup row that no longer exists.
+    pub reason_q850_text: Option<String>,
+    /// Termination reason, SIP-protocol text — resolved through the
+    /// same `cdr_reason` lookup table from `cdr.reason_sip_text_id`.
+    pub reason_sip_text: Option<String>,
+    /// Numeric Q.850 cause (16 = normal clearing, 17 = user busy,
+    /// 18 = no answer, …). `None` when the schema has no cause column
+    /// or the sniffer didn't record one.
+    pub reason_q850_cause: Option<i32>,
+    /// Numeric SIP-protocol cause.
+    pub reason_sip_cause: Option<i32>,
 }
 
-/// All `cdr` columns that `CdrRow` expects via `FromRow`. Every
-/// `query_as::<CdrRow>` SQL must include exactly this list (in any
-/// order) — sqlx's `FromRow` derive requires the result set to
-/// contain every struct field's column; missing columns surface as
-/// `Error::ColumnNotFound` at execute time, not at prepare time.
+/// All `cdr` columns that `CdrRow` expects via `FromRow`, qualified
+/// with the `cdr.` table prefix.
 ///
-/// Keeping the list in one place means `cdr::list`, `cdr_detail`,
-/// and `fetch_by_ids` all pull the same columns — no chance of one
-/// going stale when CdrRow gains a field.
+/// Every CDR query selects from the `cdr` table, so qualifying every
+/// column is always safe — and it becomes *necessary* as soon as we
+/// join the `cdr_reason` lookup table, because `cdr_reason` has its
+/// own `ID` column and a bare `ID` in the SELECT / WHERE / ORDER BY
+/// would be reported as "Column 'ID' in where clause is ambiguous".
 ///
-/// `sipcallerport` / `sipcalledport` are populated by voipmonitor
-/// when `cdr_sipport = yes` is set in voipmonitor.conf — the
-/// column is the UDP port the first INVITE/response arrived on,
-/// which is exactly what the list-page ":port" cells want to
-/// show. The earlier 8f9a508 / 24373d6 path tried to derive this
-/// from `sip_msg` (correlated subquery, then batched lookup,
-/// then party-match, then window-only) — all unnecessary
-/// because the value is right here in the cdr row. The operator
-/// has `cdr_sipport = yes`; the columns come back as `None` on
-/// installs that don't.
-pub const CDR_FULL_SELECT_COLUMNS: &str = "ID AS `id`, calldate, callend, duration, connect_duration, \
-        caller, callername, called, sipcallerip, sipcalledip, \
-        sipcallerport, sipcalledport, \
-        lastSIPresponseNum AS `last_sip_response_num`, \
-        mos_min_mult10, a_lost, b_lost, id_sensor, \
-        a_mos_lqo_mult10, b_mos_lqo_mult10, \
-        a_received, b_received, \
-        a_avgjitter_mult10, b_avgjitter_mult10, \
-        a_maxjitter, b_maxjitter, \
-        a_packet_loss_perc_mult1000, b_packet_loss_perc_mult1000, \
-        a_delay_avg_mult100, b_delay_avg_mult100, \
-        a_rtcp_loss, b_rtcp_loss, \
-        a_rtcp_maxjitter, b_rtcp_maxjitter, \
-        a_payload, b_payload, \
-        a_rtp_ptime, b_rtp_ptime, \
-        a_saddr, b_saddr";
+/// Use [`cdr_select_columns`] — not this const — to build an actual
+/// SELECT list: it appends the termination-reason columns, which
+/// depend on what the live schema supports.
+const CDR_BASE_SELECT_COLUMNS: &str = "cdr.ID AS `id`, cdr.calldate, cdr.callend, \
+        cdr.duration, cdr.connect_duration, \
+        cdr.caller, cdr.callername, cdr.called, cdr.sipcallerip, cdr.sipcalledip, \
+        cdr.sipcallerport, cdr.sipcalledport, \
+        cdr.lastSIPresponseNum AS `last_sip_response_num`, \
+        cdr.mos_min_mult10, cdr.a_lost, cdr.b_lost, cdr.id_sensor, \
+        cdr.a_mos_lqo_mult10, cdr.b_mos_lqo_mult10, \
+        cdr.a_received, cdr.b_received, \
+        cdr.a_avgjitter_mult10, cdr.b_avgjitter_mult10, \
+        cdr.a_maxjitter, cdr.b_maxjitter, \
+        cdr.a_packet_loss_perc_mult1000, cdr.b_packet_loss_perc_mult1000, \
+        cdr.a_delay_avg_mult100, cdr.b_delay_avg_mult100, \
+        cdr.a_rtcp_loss, cdr.b_rtcp_loss, \
+        cdr.a_rtcp_maxjitter, cdr.b_rtcp_maxjitter, \
+        cdr.a_payload, cdr.b_payload, \
+        cdr.a_rtp_ptime, cdr.b_rtp_ptime, \
+        cdr.a_saddr, cdr.b_saddr";
+
+/// Build the FROM clause for a CDR query, including the `cdr_reason`
+/// joins when the live schema supports the termination-reason text.
+///
+/// The aliases are fixed (`rq` = Q.850 reason, `rs` = SIP-protocol
+/// reason) so the filter SQL in `NormalizedFilters::to_where` can
+/// reference them without knowing which columns exist.
+pub fn cdr_from_clause(schema: &ReasonSchema) -> String {
+    let mut from = String::from("cdr");
+    if schema.lookup {
+        if let Some(col) = schema.q850_text_id_col {
+            from.push_str(&format!(" LEFT JOIN cdr_reason rq ON rq.ID = cdr.`{col}`"));
+        }
+        if let Some(col) = schema.sip_text_id_col {
+            from.push_str(&format!(" LEFT JOIN cdr_reason rs ON rs.ID = cdr.`{col}`"));
+        }
+    }
+    from
+}
+
+/// Build the full SELECT column list for a CDR query.
+///
+/// The termination-reason columns are always present — when the live
+/// schema doesn't support them they are selected as `NULL` literals
+/// so `CdrRow` keeps exactly one shape (sqlx's `FromRow` derive
+/// requires every struct field to exist in the result set).
+///
+/// The numeric causes are cast to `SIGNED` because VoIPmonitor may
+/// declare them `INT UNSIGNED`, and sqlx refuses to decode an
+/// unsigned MySQL integer into a signed Rust integer.
+pub fn cdr_select_columns(schema: &ReasonSchema) -> String {
+    let mut cols = String::from(CDR_BASE_SELECT_COLUMNS);
+
+    let q850_text = match (schema.lookup, schema.q850_text_id_col) {
+        (true, Some(_)) => "rq.reason".to_string(),
+        _ => "NULL".to_string(),
+    };
+    let sip_text = match (schema.lookup, schema.sip_text_id_col) {
+        (true, Some(_)) => "rs.reason".to_string(),
+        _ => "NULL".to_string(),
+    };
+    let q850_cause = if schema.q850_cause {
+        "CAST(cdr.reason_q850_cause AS SIGNED)".to_string()
+    } else {
+        "NULL".to_string()
+    };
+    let sip_cause = if schema.sip_cause {
+        "CAST(cdr.reason_sip_cause AS SIGNED)".to_string()
+    } else {
+        "NULL".to_string()
+    };
+
+    cols.push_str(&format!(
+        ", {q850_text} AS `reason_q850_text`, {sip_text} AS `reason_sip_text`, \
+         {q850_cause} AS `reason_q850_cause`, {sip_cause} AS `reason_sip_cause`"
+    ));
+    cols
+}
 
 /// View struct used by templates and the CSV exporter.
 #[derive(Debug, Clone, Serialize)]
@@ -260,6 +327,24 @@ pub struct CdrSummary {
     pub a_lost: Option<u32>,
     pub b_lost: Option<u32>,
     pub id_sensor: Option<u16>,
+    /// Termination reason as shown in the list's "reason" column.
+    /// Prefers the Q.850 (ISDN) text ("Normal clearing"), falls back
+    /// to the SIP-protocol text ("Call completed normally"), then to
+    /// the bare numeric cause ("16"). Empty string when the call has
+    /// no recorded reason — or when the live schema has no reason
+    /// columns at all (VoIPmonitor only writes them when
+    /// `cdr_reason_string_enable = yes`).
+    pub reason: String,
+    /// The raw Q.850 reason text, without the fallbacks. Empty string
+    /// when unknown.
+    pub reason_q850_text: String,
+    /// The raw SIP-protocol reason text. Empty string when unknown.
+    pub reason_sip_text: String,
+    /// Numeric Q.850 cause (16 = normal clearing, 17 = user busy,
+    /// 18 = no answer, …).
+    pub reason_q850_cause: Option<i32>,
+    /// Numeric SIP-protocol cause.
+    pub reason_sip_cause: Option<i32>,
     /// Per-leg RTP stats, codec names pre-resolved. The template
     /// walks these as `{{ cdr.rtp_a.mos_str }}` etc; the raw mult-10
     /// fields stay internal to the cdr module.
@@ -466,6 +551,29 @@ impl CdrSummary {
             src_ip_str: b_saddr_str,
             dst_ip_str: a_saddr_str,
         };
+        // Termination reason. The sniffer stores the reason as an FK
+        // into the `cdr_reason` lookup table; we resolved the text
+        // in SQL (see `cdr_select_columns`) and only have to pick
+        // which of the two flavours to show.
+        let reason_q850_text = row.reason_q850_text.unwrap_or_default();
+        let reason_sip_text = row.reason_sip_text.unwrap_or_default();
+        let reason_q850_cause = row.reason_q850_cause;
+        let reason_sip_cause = row.reason_sip_cause;
+        // One string for the list column: the Q.850 text when the
+        // sniffer recorded one, else the SIP-protocol text, else the
+        // bare numeric cause — "16" still tells an operator "normal
+        // clearing" even when the lookup text is missing.
+        let reason = if !reason_q850_text.is_empty() {
+            reason_q850_text.clone()
+        } else if !reason_sip_text.is_empty() {
+            reason_sip_text.clone()
+        } else if let Some(c) = reason_q850_cause {
+            c.to_string()
+        } else if let Some(c) = reason_sip_cause {
+            c.to_string()
+        } else {
+            String::new()
+        };
         Self {
             id: row.id,
             // Interpret the stored value as wall-clock in `db_tz_secs`,
@@ -488,7 +596,7 @@ impl CdrSummary {
             src_ip_str,
             dst_ip_str,
             // First-INVITE ports from the correlated sip_msg
-            // subquery in CDR_FULL_SELECT_COLUMNS. Empty string
+            // subquery in the SELECT column list. Empty string
             // when no message matched (one-way call, pcap-only
             // sensor, retention-flushed sip_msg, etc.) so the
             // template renders a blank cell rather than ":0".
@@ -507,6 +615,11 @@ impl CdrSummary {
             a_lost: row.a_lost,
             b_lost: row.b_lost,
             id_sensor: row.id_sensor,
+            reason_q850_text,
+            reason_sip_text,
+            reason_q850_cause,
+            reason_sip_cause,
+            reason,
             rtp_a,
             rtp_b,
         }
@@ -545,6 +658,16 @@ pub struct CdrFilters {
     pub sip_code: Option<String>,
     /// Sensor IDs. Comma-separated in the form.
     pub id_sensor: Option<String>,
+    /// Termination-reason text patterns. Comma-separated in the form;
+    /// repeated `reason=` keys in the API. Matched case-insensitively
+    /// as a substring against the Q.850 *and* the SIP-protocol reason
+    /// text, so `reason=normal` matches "Normal clearing" and
+    /// `reason=busy` matches "User busy".
+    pub reason: Option<String>,
+    /// Numeric Q.850 cause codes (16 = normal clearing, 17 = user
+    /// busy, 18 = no answer, …). Comma-separated in the form;
+    /// repeated `reason_cause=` keys in the API. Exact match.
+    pub reason_cause: Option<String>,
     /// UDP source port of the first INVITE (matches
     /// `cdr.sipcallerport`, populated when `cdr_sipport = yes` in
     /// voipmonitor.conf). Multi-value (any-of). `0` is rejected
@@ -608,6 +731,10 @@ impl CdrFilters {
             dst_ips: parse_ip_list(self.dst_ip.as_deref()),
             sip_codes: parse_u16_list(self.sip_code.as_deref()),
             sensor_ids: parse_u16_list(self.id_sensor.as_deref()),
+            // Termination reason: free-text patterns (substring,
+            // case-insensitive) + the numeric Q.850 causes.
+            reason_patterns: parse_text_list(self.reason.as_deref()),
+            reason_causes: parse_i32_list(self.reason_cause.as_deref()),
             // `0` is the empty-input sentinel in `sip_msg.port_*`
             // ("we didn't record a port") and never a real value
             // — drop it from the Vec at the parse boundary so the
@@ -714,6 +841,8 @@ mod in_clause_tests {
             dst_ips: vec![],
             sip_codes: vec![],
             sensor_ids: vec![],
+            reason_patterns: vec![],
+            reason_causes: vec![],
             src_port: vec![],
             dst_port: vec![],
             mos_min_mult10: None,
@@ -731,7 +860,7 @@ mod in_clause_tests {
             vec!["alice".into(), "bob".into(), "carol".into()],
             vec![],
         )
-        .to_where(IpColumnShape::LegacyInt, 0, 0);
+        .to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE caller IN (?,?,?)");
         let got: Vec<String> = binds
             .into_iter()
@@ -749,7 +878,7 @@ mod in_clause_tests {
             vec![],
             vec![491234567, 491234568],
         )
-        .to_where(IpColumnShape::LegacyInt, 0, 0);
+        .to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE called IN (?,?)");
         let got: Vec<String> = binds
             .into_iter()
@@ -763,7 +892,7 @@ mod in_clause_tests {
 
     #[test]
     fn empty_in_lists_add_no_clause() {
-        let (sql, binds) = f(vec![], vec![]).to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = f(vec![], vec![]).to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "");
         assert!(binds.is_empty());
     }
@@ -778,7 +907,7 @@ mod in_clause_tests {
         // when the operator meant exact-match.
         let mut f = f(vec!["alice".into(), "bob".into()], vec![]);
         f.caller = Some("a".into());
-        let (sql, _) = f.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, _) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE caller IN (?,?)");
     }
 
@@ -789,7 +918,7 @@ mod in_clause_tests {
     fn src_ips_use_inet_aton_for_legacy_shape() {
         let mut f = f(vec![], vec![]);
         f.src_ips = vec!["1.2.3.4".into(), "5.6.7.8".into()];
-        let (sql, binds) = f.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE sipcallerip IN (INET_ATON(?),INET_ATON(?))");
         let got: Vec<String> = binds
             .into_iter()
@@ -810,7 +939,7 @@ mod in_clause_tests {
     fn src_ips_use_inet6_aton_for_varbinary_shape() {
         let mut f = f(vec![], vec![]);
         f.src_ips = vec!["1.2.3.4".into(), "2001:db8::1".into()];
-        let (sql, binds) = f.to_where(IpColumnShape::Varbinary, 0, 0);
+        let (sql, binds) = f.to_where(IpColumnShape::Varbinary, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(
             sql,
             "WHERE sipcallerip IN (INET6_ATON(?),INET6_ATON(?))"
@@ -833,11 +962,11 @@ mod in_clause_tests {
         let mut f = f(vec![], vec![]);
         f.src_ips = vec!["1.2.3.4".into()];
         f.dst_ips = vec!["5.6.7.8".into()];
-        let (sql, _) = f.to_where(IpColumnShape::Varbinary, 0, 0);
+        let (sql, _) = f.to_where(IpColumnShape::Varbinary, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(sql.contains("sipcallerip IN (INET6_ATON(?)"));
         assert!(sql.contains("sipcalledip IN (INET6_ATON(?)"));
         // And vice versa for legacy.
-        let (sql, _) = f.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, _) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(sql.contains("sipcallerip IN (INET_ATON(?)"));
         assert!(sql.contains("sipcalledip IN (INET_ATON(?)"));
     }
@@ -859,7 +988,7 @@ mod in_clause_tests {
         // so the SQL shape is unambiguous.
         let mut nf = f(normalized.caller_in.clone(), vec![]);
         nf.caller = normalized.caller.clone();
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE caller IN (?,?,?)");
         assert_eq!(binds.len(), 3);
     }
@@ -874,7 +1003,7 @@ mod in_clause_tests {
         assert_eq!(normalized.called_in, vec![491234567, 491234568, 491234569]);
         let mut nf = f(vec![], normalized.called_in.clone());
         nf.called = normalized.called.clone();
-        let (sql, _) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, _) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE called IN (?,?,?)");
     }
 
@@ -890,7 +1019,7 @@ mod in_clause_tests {
         assert!(normalized.caller_in.is_empty());
         let mut nf = f(vec![], vec![]);
         nf.caller = normalized.caller.clone();
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE caller LIKE ?");
         let got: Vec<String> = binds
             .into_iter()
@@ -918,7 +1047,7 @@ mod in_clause_tests {
         assert!(normalized.called_in.is_empty());
         let mut nf = f(vec![], vec![]);
         nf.called = normalized.called.clone();
-        let (sql, _) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, _) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE called LIKE ?");
     }
 
@@ -969,7 +1098,7 @@ mod in_clause_tests {
         // Operator is IST (+5:30 = 19800s); DB stores naive UTC+8
         // (= 8 * 3600 = 28800s). Shift = 28800 - 19800 = +9000s
         // (2h30m forward).
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 19800, 28800);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 19800, 28800, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE calldate >= ? AND calldate <= ?");
         assert_eq!(binds.len(), 2);
 
@@ -1008,7 +1137,7 @@ mod in_clause_tests {
                 .and_hms_opt(0, 0, 0)
                 .unwrap(),
         );
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 28800, 28800);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 28800, 28800, &ReasonSchema::UNSUPPORTED);
         assert_eq!(sql, "WHERE calldate >= ?");
         let FilterBind::DateTime(from) = &binds[0] else {
             panic!("expected DateTime bind");
@@ -1035,7 +1164,7 @@ mod in_clause_tests {
                 .unwrap(),
         );
         // Nepal (+5:45 = 20700s) operator, UTC+8 (= 28800s) DB.
-        let (_sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 20700, 28800);
+        let (_sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 20700, 28800, &ReasonSchema::UNSUPPORTED);
         let FilterBind::DateTime(from) = &binds[0] else {
             panic!("expected DateTime bind");
         };
@@ -1060,7 +1189,7 @@ mod in_clause_tests {
     fn src_port_emits_single_exists_against_sip_msg() {
         let mut nf = f(vec![], vec![]);
         nf.src_port = vec![5060];
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(
             !sql.contains("EXISTS (SELECT 1 FROM sip_msg"),
             "port filter must not use a sip_msg EXISTS subquery anymore: {sql}"
@@ -1089,7 +1218,7 @@ mod in_clause_tests {
     fn dst_port_emits_single_exists_against_sip_msg() {
         let mut nf = f(vec![], vec![]);
         nf.dst_port = vec![5061];
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(
             !sql.contains("EXISTS (SELECT 1 FROM sip_msg"),
             "port filter must not use a sip_msg EXISTS subquery anymore: {sql}"
@@ -1123,7 +1252,7 @@ mod in_clause_tests {
         let mut nf = f(vec![], vec![]);
         nf.src_port = vec![5060];
         nf.dst_port = vec![5061];
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(
             !sql.contains("EXISTS (SELECT 1 FROM sip_msg"),
             "port filter must not use a sip_msg EXISTS subquery anymore: {sql}"
@@ -1145,7 +1274,7 @@ mod in_clause_tests {
     #[test]
     fn no_ports_means_no_exists_clause() {
         let nf = f(vec![], vec![]);
-        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0);
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(sql.is_empty(), "expected empty WHERE, got: {sql}");
         assert!(binds.is_empty());
         assert!(!sql.contains("sip_msg"));
@@ -1178,6 +1307,14 @@ pub struct NormalizedFilters {
     pub dst_ips: Vec<String>,
     pub sip_codes: Vec<u16>,
     pub sensor_ids: Vec<u16>,
+    /// Termination-reason text patterns. Each one is matched as a
+    /// case-insensitive substring against the Q.850 *and* the
+    /// SIP-protocol reason text; the patterns are OR-ed with each
+    /// other. Emits `(rq.reason LIKE ? OR rs.reason LIKE ?) OR (…)`.
+    pub reason_patterns: Vec<String>,
+    /// Numeric Q.850 cause codes (16 = normal clearing, …). Exact
+    /// match, any-of: emits `cdr.reason_q850_cause IN (?,?,?)`.
+    pub reason_causes: Vec<i32>,
     /// UDP source port filter — emits `cdr.sipcallerport IN (?, ?, ?)`
     /// in `to_where()`. Direct column match on the cdr row (no
     /// sip_msg join). None = "no port filter".
@@ -1223,11 +1360,17 @@ impl NormalizedFilters {
     /// TZ mismatch that puts the window boundary in the wrong
     /// moment, so "Today" returns the wrong slice of calls when
     /// the operator and DB TZs differ.
+    ///
+    /// `reason_schema` tells the function what the live VoIPmonitor
+    /// schema supports: the termination-reason filter is only
+    /// emitted when the `cdr_reason` columns actually exist (see
+    /// [`crate::db::ReasonSchema`]).
     pub fn to_where(
         &self,
         ip_shape: IpColumnShape,
         op_tz_secs: i32,
         db_tz_secs: i32,
+        reason_schema: &ReasonSchema,
     ) -> (String, Vec<FilterBind>) {
         let shape = ip_shape;
         let mut parts: Vec<String> = Vec::new();
@@ -1387,6 +1530,12 @@ impl NormalizedFilters {
             parts.push("duration <= ?".into());
             binds.push(FilterBind::U32(d));
         }
+        // Termination-reason filter — the last clause so its binds
+        // stay in the same order as the SQL text.
+        if let Some((cond, mut reason_binds)) = self.reason_where(reason_schema) {
+            parts.push(cond);
+            binds.append(&mut reason_binds);
+        }
 
         let where_sql = if parts.is_empty() {
             String::new()
@@ -1394,6 +1543,89 @@ impl NormalizedFilters {
             format!("WHERE {}", parts.join(" AND "))
         };
         (where_sql, binds)
+    }
+
+    /// Build the termination-reason WHERE fragment.
+    ///
+    /// Two independent filters, AND-ed together:
+    ///
+    ///   * `reason_patterns` — free text. Each pattern is a
+    ///     case-insensitive substring match against the Q.850 reason
+    ///     text *and* the SIP-protocol reason text (a call's "why did
+    ///     it end" can be described by either). The patterns are
+    ///     OR-ed with each other, so `reason=busy&reason=normal`
+    ///     means "busy OR normal".
+    ///   * `reason_causes` — the numeric Q.850 cause codes, exact
+    ///     match: `cdr.reason_q850_cause IN (?,?,?)`.
+    ///
+    /// Returns `None` when there's nothing to filter on — either the
+    /// operator didn't ask for a reason filter, or the live schema
+    /// has no reason columns at all (VoIPmonitor only writes them
+    /// when `cdr_reason_string_enable = yes`). In that case the
+    /// filter is skipped rather than breaking the query with
+    /// "Unknown column"; the operator sees a warning in the log and
+    /// the filter panel says the feature is unavailable.
+    fn reason_where(&self, schema: &ReasonSchema) -> Option<(String, Vec<FilterBind>)> {
+        if self.reason_patterns.is_empty() && self.reason_causes.is_empty() {
+            return None;
+        }
+        if !schema.supports_text() && !schema.supports_cause() {
+            tracing::warn!(
+                "reason filter requested but this VoIPmonitor schema has no reason columns — filter ignored"
+            );
+            return None;
+        }
+
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<FilterBind> = Vec::new();
+
+        // Free-text patterns.
+        if !self.reason_patterns.is_empty() && schema.supports_text() {
+            let mut frags: Vec<String> = Vec::new();
+            for p in &self.reason_patterns {
+                let mut frag = String::from("(");
+                let mut frag_binds: Vec<FilterBind> = Vec::new();
+                if schema.q850_text_id_col.is_some() {
+                    frag.push_str("rq.reason LIKE ?");
+                    frag_binds.push(FilterBind::Str(format!("%{p}%")));
+                }
+                if schema.sip_text_id_col.is_some() {
+                    if !frag_binds.is_empty() {
+                        frag.push_str(" OR ");
+                    }
+                    frag.push_str("rs.reason LIKE ?");
+                    frag_binds.push(FilterBind::Str(format!("%{p}%")));
+                }
+                frag.push(')');
+                frags.push(frag);
+                binds.extend(frag_binds);
+            }
+            if frags.len() > 1 {
+                // Parenthesise the OR group: without the wrapper,
+                // `A OR B AND C` binds the AND to the last fragment
+                // only (SQL operator precedence) and the numeric
+                // cause filter would leak out of the text group.
+                conds.push(format!("({})", frags.join(" OR ")));
+            } else if !frags.is_empty() {
+                conds.push(frags.join(" OR "));
+            }
+        }
+
+        // Numeric Q.850 causes.
+        if !self.reason_causes.is_empty() && schema.supports_cause() {
+            conds.push(format!(
+                "cdr.reason_q850_cause IN ({})",
+                placeholders(self.reason_causes.len())
+            ));
+            for c in &self.reason_causes {
+                binds.push(FilterBind::I32(*c));
+            }
+        }
+
+        if conds.is_empty() {
+            return None;
+        }
+        Some((conds.join(" AND "), binds))
     }
 }
 
@@ -1403,6 +1635,9 @@ pub enum FilterBind {
     Str(String),
     U32(u32),
     U16(u16),
+    /// Signed 32-bit integer — used for the numeric Q.850 cause
+    /// codes (`cdr.reason_q850_cause`).
+    I32(i32),
 }
 
 fn placeholders(n: usize) -> String {
@@ -1422,11 +1657,32 @@ fn placeholders(n: usize) -> String {
 /// exactly the right place — we want the filter chip to error
 /// visibly, not to silently drop the user's typed value).
 fn parse_ip_list(s: Option<&str>) -> Vec<String> {
+    parse_text_list(s)
+}
+
+/// Parse a comma-separated list of free-text values, dropping empty
+/// entries. Used by the termination-reason filter — the operator
+/// types "normal clearing" (or several, comma-separated) and each
+/// one is matched as a case-insensitive substring against the reason
+/// text.
+fn parse_text_list(s: Option<&str>) -> Vec<String> {
     let Some(s) = s else { return Vec::new() };
     s.split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(String::from)
+        .collect()
+}
+
+/// Parse a comma-separated list of signed integers (the numeric Q.850
+/// cause codes). Unparseable entries are dropped silently — a partial
+/// list is more useful than an error.
+fn parse_i32_list(s: Option<&str>) -> Vec<i32> {
+    let Some(s) = s else { return Vec::new() };
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse::<i32>().ok())
         .collect()
 }
 
@@ -1500,16 +1756,21 @@ pub async fn list(
     ip_shape: IpColumnShape,
     tz: FixedOffset,
     db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
 ) -> Result<CdrPage, sqlx::Error> {
-    let (where_sql, binds) = f.to_where(ip_shape, tz.local_minus_utc(), db_tz_secs);
+    let (where_sql, binds) =
+        f.to_where(ip_shape, tz.local_minus_utc(), db_tz_secs, reason_schema);
     let limit = f.page_size + 1;
-    // Use the shared `CDR_FULL_SELECT_COLUMNS` so `query_as::<CdrRow>`
-    // never trips `ColumnNotFound` when the struct gains a field.
+    // Use the shared `cdr_select_columns` / `cdr_from_clause` helpers
+    // so `query_as::<CdrRow>` never trips `ColumnNotFound` when the
+    // struct gains a field — and so the `cdr_reason` joins are
+    // present whenever the reason filter needs them.
     let sql = format!(
-        "SELECT {} FROM cdr {where_sql} \
-          ORDER BY calldate DESC, ID DESC \
+        "SELECT {} FROM {} {where_sql} \
+          ORDER BY cdr.calldate DESC, cdr.ID DESC \
           LIMIT ? OFFSET ?",
-        CDR_FULL_SELECT_COLUMNS,
+        cdr_select_columns(reason_schema),
+        cdr_from_clause(reason_schema),
     );
     let mut q = sqlx::query_as::<_, CdrRow>(&sql);
     for b in &binds {
@@ -1518,6 +1779,7 @@ pub async fn list(
             FilterBind::Str(s) => q.bind(s),
             FilterBind::U32(v) => q.bind(*v),
             FilterBind::U16(v) => q.bind(*v),
+            FilterBind::I32(v) => q.bind(*v),
         };
     }
     q = q.bind(limit).bind(f.offset());
@@ -1529,7 +1791,7 @@ pub async fn list(
     // Resolve the first-INVITE port for each row in a single batched
     // query (50 rows × 1 indexed seek each is well under 100 ms; the
     // alternative — putting the port lookup as a subquery in
-    // `CDR_FULL_SELECT_COLUMNS` — turned the basic start page into
+    // the shared SELECT column list — turned the basic start page into
     // a 30 s timeout because it ran the subquery for every candidate
     let summaries: Vec<CdrSummary> = rows
         .into_iter()
@@ -1553,15 +1815,17 @@ pub fn list_stream(
     ip_shape: IpColumnShape,
     op_tz_secs: i32,
     db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
 ) -> ReceiverStream<Result<CdrRow, sqlx::Error>> {
-    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs);
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
     // Shared with `list` — keeps `query_as::<CdrRow>` satisfied even
     // after the struct gains columns.
     let sql = format!(
-        "SELECT {} FROM cdr {where_sql} \
-          ORDER BY calldate DESC, ID DESC \
+        "SELECT {} FROM {} {where_sql} \
+          ORDER BY cdr.calldate DESC, cdr.ID DESC \
           LIMIT ?",
-        CDR_FULL_SELECT_COLUMNS,
+        cdr_select_columns(reason_schema),
+        cdr_from_clause(reason_schema),
     );
     let (tx, rx) = mpsc::channel(64);
     let pool = pool.clone();
@@ -1573,6 +1837,7 @@ pub fn list_stream(
                 FilterBind::Str(s) => q.bind(s),
                 FilterBind::U32(v) => q.bind(*v),
                 FilterBind::U16(v) => q.bind(*v),
+                FilterBind::I32(v) => q.bind(*v),
             };
         }
         q = q.bind(limit as i64);
@@ -1598,12 +1863,14 @@ pub async fn list_ids_matching(
     ip_shape: IpColumnShape,
     op_tz_secs: i32,
     db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
 ) -> Result<Vec<u64>, sqlx::Error> {
-    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs);
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
     let sql = format!(
-        "SELECT ID FROM cdr {where_sql} \
-         ORDER BY calldate DESC, ID DESC \
-         LIMIT ?"
+        "SELECT cdr.ID FROM {} {where_sql} \
+         ORDER BY cdr.calldate DESC, cdr.ID DESC \
+         LIMIT ?",
+        cdr_from_clause(reason_schema),
     );
     let mut q = sqlx::query_scalar::<_, u64>(&sql);
     for b in &binds {
@@ -1612,6 +1879,7 @@ pub async fn list_ids_matching(
             FilterBind::Str(s) => q.bind(s),
             FilterBind::U32(v) => q.bind(*v),
             FilterBind::U16(v) => q.bind(*v),
+            FilterBind::I32(v) => q.bind(*v),
         };
     }
     q = q.bind(limit as i64);
@@ -1631,6 +1899,7 @@ pub async fn fetch_by_ids(
     ids: &[u64],
     tz: FixedOffset,
     db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
 ) -> Result<std::collections::HashMap<u64, CdrSummary>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(std::collections::HashMap::new());
@@ -1646,8 +1915,9 @@ pub async fn fetch_by_ids(
         return Ok(std::collections::HashMap::new());
     }
     let sql = format!(
-        "SELECT {} FROM cdr WHERE ID IN ({})",
-        CDR_FULL_SELECT_COLUMNS,
+        "SELECT {} FROM {} WHERE cdr.ID IN ({})",
+        cdr_select_columns(reason_schema),
+        cdr_from_clause(reason_schema),
         placeholders(clean.len())
     );
     let mut q = sqlx::query_as::<_, CdrRow>(&sql);
@@ -1679,6 +1949,7 @@ pub async fn ids_for_query_string(
     limit: usize,
     ip_shape: IpColumnShape,
     db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
 ) -> Result<Vec<u64>, crate::error::AppError> {
     let params = crate::routes::cdr::parse_query_params(raw_query);
     let q = crate::routes::cdr::SingleParams {
@@ -1708,6 +1979,7 @@ pub async fn ids_for_query_string(
             ip_shape,
             tz.local_minus_utc(),
             db_tz_secs,
+            reason_schema,
         ),
     )
     .await
@@ -2243,6 +2515,333 @@ fn parse_sip_response(response_content: &str, fallback_code: u16) -> (u16, Strin
 }
 
 #[cfg(test)]
+mod reason_tests {
+    use super::*;
+
+    /// A schema that has everything: the classic VoIPmonitor FK column
+    /// names, both cause columns and the `cdr_reason` lookup table.
+    fn full_schema() -> ReasonSchema {
+        ReasonSchema {
+            q850_text_id_col: Some("reason_q850_text_id"),
+            sip_text_id_col: Some("reason_sip_text_id"),
+            q850_cause: true,
+            sip_cause: true,
+            lookup: true,
+        }
+    }
+
+    /// The codebook-mode naming — VoIPmonitor renames the FK columns
+    /// to `reason_q850_id` / `reason_sip_id` there.
+    fn codebook_schema() -> ReasonSchema {
+        ReasonSchema {
+            q850_text_id_col: Some("reason_q850_id"),
+            sip_text_id_col: Some("reason_sip_id"),
+            q850_cause: true,
+            sip_cause: true,
+            lookup: true,
+        }
+    }
+
+    /// A minimal `CdrRow` with only the termination-reason fields
+    /// populated — everything else is `None`.
+    fn mk_row_with_reason(
+        q850: Option<&str>,
+        sip: Option<&str>,
+        cause: Option<i32>,
+    ) -> CdrRow {
+        CdrRow {
+            id: 1,
+            calldate: NaiveDate::from_ymd_opt(2026, 12, 3)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            callend: NaiveDate::from_ymd_opt(2026, 12, 3)
+                .unwrap()
+                .and_hms_opt(0, 0, 1)
+                .unwrap(),
+            duration: None,
+            connect_duration: None,
+            caller: None,
+            callername: None,
+            called: None,
+            sipcallerip: None,
+            sipcalledip: None,
+            sipcallerport: None,
+            sipcalledport: None,
+            last_sip_response_num: None,
+            mos_min_mult10: None,
+            a_lost: None,
+            b_lost: None,
+            id_sensor: None,
+            a_mos_lqo_mult10: None,
+            b_mos_lqo_mult10: None,
+            a_received: None,
+            b_received: None,
+            a_avgjitter_mult10: None,
+            b_avgjitter_mult10: None,
+            a_maxjitter: None,
+            b_maxjitter: None,
+            a_packet_loss_perc_mult1000: None,
+            b_packet_loss_perc_mult1000: None,
+            a_delay_avg_mult100: None,
+            b_delay_avg_mult100: None,
+            a_rtcp_loss: None,
+            b_rtcp_loss: None,
+            a_rtcp_maxjitter: None,
+            b_rtcp_maxjitter: None,
+            a_payload: None,
+            b_payload: None,
+            a_rtp_ptime: None,
+            b_rtp_ptime: None,
+            a_saddr: None,
+            b_saddr: None,
+            reason_q850_text: q850.map(String::from),
+            reason_sip_text: sip.map(String::from),
+            reason_q850_cause: cause,
+            reason_sip_cause: None,
+        }
+    }
+
+    /// A `NormalizedFilters` with nothing but the reason bits set.
+    fn filters_with_reason(
+        patterns: Vec<&str>,
+        causes: Vec<i32>,
+    ) -> NormalizedFilters {        NormalizedFilters {
+            from: None,
+            to: None,
+            caller: None,
+            called: None,
+            caller_in: vec![],
+            called_in: vec![],
+            src_ips: vec![],
+            dst_ips: vec![],
+            sip_codes: vec![],
+            sensor_ids: vec![],
+            reason_patterns: patterns.into_iter().map(String::from).collect(),
+            reason_causes: causes,
+            src_port: vec![],
+            dst_port: vec![],
+            mos_min_mult10: None,
+            mos_max_mult10: None,
+            min_duration: None,
+            max_duration: None,
+            page: 1,
+            page_size: 50,
+        }
+    }
+
+    /// The SELECT on a schema without reason support must not name any
+    /// `cdr_reason` column — otherwise every CDR query dies with
+    /// "Unknown column" on installs that never enabled
+    /// `cdr_reason_string_enable`.
+    #[test]
+    fn select_on_unsupported_schema_uses_null_literals() {
+        let cols = cdr_select_columns(&ReasonSchema::UNSUPPORTED);
+        assert!(cols.contains("NULL AS `reason_q850_text`"));
+        assert!(cols.contains("NULL AS `reason_sip_text`"));
+        assert!(cols.contains("NULL AS `reason_q850_cause`"));
+        assert!(cols.contains("NULL AS `reason_sip_cause`"));
+        assert!(!cols.contains("cdr_reason"), "cols = {cols}");
+        assert_eq!(cdr_from_clause(&ReasonSchema::UNSUPPORTED), "cdr");
+    }
+
+    /// The supported schema joins the `cdr_reason` lookup table and
+    /// reads the reason text + the numeric cause.
+    #[test]
+    fn select_on_supported_schema_joins_the_lookup_table() {
+        let cols = cdr_select_columns(&full_schema());
+        assert!(cols.contains("rq.reason AS `reason_q850_text`"));
+        assert!(cols.contains("rs.reason AS `reason_sip_text`"));
+        assert!(cols.contains("CAST(cdr.reason_q850_cause AS SIGNED)"));
+        let from = cdr_from_clause(&full_schema());
+        assert!(from.contains("LEFT JOIN cdr_reason rq ON rq.ID = cdr.`reason_q850_text_id`"));
+        assert!(from.contains("LEFT JOIN cdr_reason rs ON rs.ID = cdr.`reason_sip_text_id`"));
+    }
+
+    /// Every `cdr` column is table-qualified — the `cdr_reason` lookup
+    /// table has an `ID` column of its own, so a bare `ID` in the
+    /// SELECT / WHERE / ORDER BY would be ambiguous.
+    #[test]
+    fn select_qualifies_the_cdr_columns() {
+        let cols = cdr_select_columns(&full_schema());
+        assert!(cols.starts_with("cdr.ID AS `id`"), "cols = {cols}");
+        assert!(!cols.contains(", ID "), "bare ID would be ambiguous: {cols}");
+    }
+
+    /// Regression: the OR-ed text group must be parenthesised before
+    /// it is AND-ed with the numeric cause filter. Without the
+    /// parentheses `A OR B AND C` binds the AND to the last fragment
+    /// only (SQL operator precedence) — the cause filter would then
+    /// apply to one pattern only.
+    #[test]
+    fn or_group_is_parenthesised_before_the_and_with_the_cause_filter() {
+        let (sql, binds) = filters_with_reason(vec!["busy", "normal"], vec![17])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(
+            sql,
+            "WHERE ((rq.reason LIKE ? OR rs.reason LIKE ?) OR (rq.reason LIKE ? OR rs.reason LIKE ?)) \
+             AND cdr.reason_q850_cause IN (?)"
+        );
+        assert_eq!(binds.len(), 5);
+    }
+
+    /// The codebook-mode column names are used verbatim in the join.
+    #[test]
+    fn from_clause_uses_the_probed_column_names() {
+        let from = cdr_from_clause(&codebook_schema());
+        assert!(from.contains("cdr.`reason_q850_id`"));
+        assert!(from.contains("cdr.`reason_sip_id`"));
+        assert!(!from.contains("reason_q850_text_id"));
+    }
+
+    /// A free-text reason filter is a case-insensitive substring match
+    /// against both reason texts.
+    #[test]
+    fn reason_pattern_emits_like_on_both_reason_texts() {
+        let (sql, binds) = filters_with_reason(vec!["busy"], vec![])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(sql, "WHERE (rq.reason LIKE ? OR rs.reason LIKE ?)");
+        let got: Vec<String> = binds
+            .into_iter()
+            .map(|b| match b {
+                FilterBind::Str(s) => s,
+                _ => panic!("expected a Str bind for the reason filter"),
+            })
+            .collect();
+        assert_eq!(got, vec!["%busy%", "%busy%"]);
+    }
+
+    /// Several reasons are OR-ed with each other.
+    #[test]
+    fn several_reason_patterns_are_or_ed() {
+        let (sql, binds) = filters_with_reason(vec!["busy", "normal"], vec![])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(
+            sql,
+            "WHERE ((rq.reason LIKE ? OR rs.reason LIKE ?) OR (rq.reason LIKE ? OR rs.reason LIKE ?))"
+        );
+        assert_eq!(binds.len(), 4);
+    }
+
+    /// Only the Q.850 text exists → one LIKE per pattern, no `rs.`
+    /// reference (the alias wouldn't exist in the FROM clause).
+    #[test]
+    fn reason_pattern_without_sip_text_uses_one_like() {
+        let schema = ReasonSchema {
+            q850_text_id_col: Some("reason_q850_text_id"),
+            sip_text_id_col: None,
+            q850_cause: true,
+            sip_cause: false,
+            lookup: true,
+        };
+        let (sql, binds) = filters_with_reason(vec!["busy"], vec![])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &schema);
+        assert_eq!(sql, "WHERE (rq.reason LIKE ?)");
+        assert_eq!(binds.len(), 1);
+    }
+
+    /// The numeric Q.850 causes are an exact-match IN list.
+    #[test]
+    fn reason_causes_emit_an_in_clause() {
+        let (sql, binds) = filters_with_reason(vec![], vec![16, 17])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(sql, "WHERE cdr.reason_q850_cause IN (?,?)");
+        let got: Vec<i32> = binds
+            .into_iter()
+            .map(|b| match b {
+                FilterBind::I32(v) => v,
+                _ => panic!("expected an I32 bind for the cause filter"),
+            })
+            .collect();
+        assert_eq!(got, vec![16, 17]);
+    }
+
+    /// Text filter + cause filter are AND-ed together.
+    #[test]
+    fn reason_text_and_cause_are_combined_with_and() {
+        let (sql, binds) = filters_with_reason(vec!["busy"], vec![17])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &full_schema());
+        assert_eq!(
+            sql,
+            "WHERE (rq.reason LIKE ? OR rs.reason LIKE ?) AND cdr.reason_q850_cause IN (?)"
+        );
+        assert_eq!(binds.len(), 3);
+    }
+
+    /// On a schema without reason columns the reason filter is
+    /// dropped instead of breaking the query. (The operator gets a
+    /// warning in the log and the filter panel says the feature is
+    /// unavailable.)
+    #[test]
+    fn reason_filter_is_dropped_on_unsupported_schema() {
+        let (sql, binds) = filters_with_reason(vec!["busy"], vec![17])
+            .to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert_eq!(sql, "");
+        assert!(binds.is_empty());
+    }
+
+    /// The form's comma-separated input is split into one pattern per
+    /// value, and the numeric causes likewise.
+    #[test]
+    fn normalized_splits_comma_separated_reason_input() {
+        let mut raw = CdrFilters::default();
+        raw.reason = Some("busy, normal clearing".into());
+        raw.reason_cause = Some("16,17, 18".into());
+        let n = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.reason_patterns, vec!["busy", "normal clearing"]);
+        assert_eq!(n.reason_causes, vec![16, 17, 18]);
+        // The typed value stays in the raw filter so the form can
+        // re-render it.
+        assert_eq!(n.caller, None);
+    }
+
+    /// Unparseable cause codes are dropped, not fatal.
+    #[test]
+    fn normalized_drops_unparseable_cause_codes() {
+        let mut raw = CdrFilters::default();
+        raw.reason_cause = Some("16,abc,,18".into());
+        let n = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.reason_causes, vec![16, 18]);
+    }
+
+    /// The reason text expression picks the Q.850 text first, then the
+    /// SIP-protocol text.
+    #[test]
+    fn reason_text_expr_prefers_the_q850_text() {
+        assert_eq!(
+            reason_text_expr(&full_schema()).as_deref(),
+            Some("COALESCE(rq.reason, rs.reason)")
+        );
+        assert_eq!(reason_text_expr(&ReasonSchema::UNSUPPORTED), None);
+    }
+
+    /// `CdrSummary::from_row` picks the Q.850 text for the display
+    /// column, falling back to the SIP text and then to the bare
+    /// numeric cause.
+    #[test]
+    fn summary_reason_prefers_q850_then_sip_then_cause() {
+        let row = mk_row_with_reason(Some("Normal clearing"), Some("Call completed"), Some(16));
+        let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
+        assert_eq!(s.reason, "Normal clearing");
+        assert_eq!(s.reason_q850_text, "Normal clearing");
+        assert_eq!(s.reason_sip_text, "Call completed");
+        assert_eq!(s.reason_q850_cause, Some(16));
+
+        let row = mk_row_with_reason(None, Some("Call completed"), None);
+        let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
+        assert_eq!(s.reason, "Call completed");
+
+        let row = mk_row_with_reason(None, None, Some(16));
+        let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
+        assert_eq!(s.reason, "16");
+
+        let row = mk_row_with_reason(None, None, None);
+        let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
+        assert_eq!(s.reason, "");
+    }
+}
+
+#[cfg(test)]
 mod sip_parse_tests {
     use super::*;
 
@@ -2353,6 +2952,27 @@ pub struct DistinctValues {
     pub sensor_ids: Vec<u16>,
     pub src_ips: Vec<IpAddr>,
     pub dst_ips: Vec<IpAddr>,
+    /// Distinct termination-reason texts observed in the window (e.g.
+    /// "Normal clearing", "User busy"). Empty when the live schema
+    /// has no reason columns.
+    pub reasons: Vec<String>,
+}
+
+/// The SQL expression that yields a CDR's termination-reason text —
+/// the Q.850 text when present, else the SIP-protocol text. Returns
+/// `None` when the live schema can't resolve a reason at all.
+pub fn reason_text_expr(schema: &ReasonSchema) -> Option<String> {
+    if !schema.lookup {
+        return None;
+    }
+    let q850 = schema.q850_text_id_col.map(|_| "rq.reason");
+    let sip = schema.sip_text_id_col.map(|_| "rs.reason");
+    match (q850, sip) {
+        (Some(a), Some(b)) => Some(format!("COALESCE({a}, {b})")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    }
 }
 
 /// Returns up to `limit` distinct values per field, scoped to the last
@@ -2363,6 +2983,7 @@ pub async fn distinct_values(
     limit: u32,
     tz: FixedOffset,
     db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
 ) -> Result<DistinctValues, sqlx::Error> {
     // `today_window_in_tz` returns the operator-TZ midnight-naive
     // bounds. The DB column is naive in `db_tz_secs`; shift before
@@ -2416,11 +3037,40 @@ pub async fn distinct_values(
     .fetch_all(pool)
     .await?;
 
+    // Termination reasons — only when the live schema carries the
+    // `cdr_reason` lookup table. This one is a convenience (the
+    // chips in the filter panel), so a failure must not break the
+    // page: we log it and continue with an empty list.
+    let reasons: Vec<String> = match reason_text_expr(reason_schema) {
+        None => Vec::new(),
+        Some(expr) => {
+            let sql = format!(
+                "SELECT DISTINCT {expr} FROM {} \
+                  WHERE cdr.calldate >= ? AND {expr} IS NOT NULL \
+                  ORDER BY {expr} ASC LIMIT ?",
+                cdr_from_clause(reason_schema),
+            );
+            match sqlx::query_scalar(&sql)
+                .bind(since)
+                .bind(limit)
+                .fetch_all(pool)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "distinct termination reasons query failed");
+                    Vec::new()
+                }
+            }
+        }
+    };
+
     Ok(DistinctValues {
         sip_codes,
         sensor_ids,
         src_ips,
         dst_ips,
+        reasons,
     })
 }
 
@@ -2666,6 +3316,10 @@ mod rtp_leg_tests {
             b_saddr: Some(IpAddr::V4(0x0a00_0002)),
             sipcallerport: None,
             sipcalledport: None,
+            reason_q850_text: None,
+            reason_sip_text: None,
+            reason_q850_cause: None,
+            reason_sip_cause: None,
         };
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
         // SIP-level IPs stay where they were.
@@ -2729,6 +3383,10 @@ mod rtp_leg_tests {
             b_saddr: None,
             sipcallerport: None,
             sipcalledport: None,
+            reason_q850_text: None,
+            reason_sip_text: None,
+            reason_q850_cause: None,
+            reason_sip_cause: None,
         };
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
         assert_eq!(s.rtp_a.src_ip_str, "");
@@ -2796,6 +3454,10 @@ mod rtp_leg_tests {
                 b_saddr: None,
                 sipcallerport: None,
                 sipcalledport: None,
+                reason_q850_text: None,
+                reason_sip_text: None,
+                reason_q850_cause: None,
+                reason_sip_cause: None,
             };
             CdrSummary::from_row(
                 row,

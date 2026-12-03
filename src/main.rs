@@ -94,11 +94,18 @@ async fn main() -> anyhow::Result<()> {
     let ip_shape = db::detect_ip_column_shape(&pool).await;
     tracing::info!(?ip_shape, "ip column shape detected");
 
+    // Detect the termination-reason columns (`cdr.reason_q850_text_id`
+    // …) + the `cdr_reason` lookup table. VoIPmonitor only creates
+    // them when `cdr_reason_string_enable = yes`, so the app has to
+    // branch the CDR SQL on what the live schema actually has.
+    let reason_schema = db::detect_reason_schema(&pool).await;
+
     let state = AppState {
         config: config.clone(),
         pool,
         tokens: std::sync::Arc::new(crate::auth::token::TokenStore::new()),
         ip_shape: std::sync::Arc::new(ip_shape),
+        reason_schema: std::sync::Arc::new(reason_schema),
     };
 
     let app = build_router(&config, state);
@@ -339,6 +346,7 @@ mod tests {
             pool,
             tokens: std::sync::Arc::new(crate::auth::token::TokenStore::new()),
             ip_shape: std::sync::Arc::new(crate::db::IpColumnShape::LegacyInt),
+            reason_schema: std::sync::Arc::new(crate::db::ReasonSchema::UNSUPPORTED),
         }
     }
 

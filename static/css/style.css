@@ -208,6 +208,19 @@ table.cdrs input[type="checkbox"] {
   cursor: pointer;
 }
 
+/* Termination-reason cell. The reason text can be long ("Call
+   forwarded, not answered"), so it is clamped to a single line and
+   truncated with an ellipsis; the full text stays available in the
+   cell's title tooltip and on the CDR detail page. */
+.reason-text {
+  display: inline-block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
 .error {
   background: rgba(255, 84, 112, 0.1);
   border: 1px solid var(--danger);

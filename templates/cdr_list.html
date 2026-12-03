@@ -204,6 +204,30 @@
         {% endif %}
       </div>
     </details>
+    {# Termination reasons #}
+    <details class="multi-select">
+      <summary>
+        <span>Reason(s)</span>
+        <span class="ms-count">{{ filters.reason_display }}</span>
+        <button type="button" class="ms-clear"
+                onclick="clearSection(this, 'text', ['checkbox'])">clear</button>
+      </summary>
+      <input type="text" name="reason" placeholder="Reason text (comma-separated)" value="{{ filters.reason_str }}"
+             title="Termination reason — case-insensitive substring match against the Q.850 and SIP reason texts. Separate several values with commas.">
+      <input type="text" name="reason_cause" placeholder="Q.850 cause codes (comma-separated)" value="{{ filters.reason_cause_str }}"
+             title="Numeric Q.850 cause codes: 16 = normal clearing, 17 = user busy, 18 = no answer, 19 = no answer (alerted), 21 = call rejected, 31 = normal call clearing.">
+      <div class="chips">
+        {% for item in distinct.reasons %}
+        <label class="chip {% if item.is_checked %}selected{% endif %}">
+          <input type="checkbox" name="reason" value="{{ item.value }}" {% if item.is_checked %}checked{% endif %}>
+          <span>{{ item.value }}</span>
+        </label>
+        {% endfor %}
+        {% if distinct.reasons.len() == 0 %}
+          <span class="muted small">{% if filters.reason_supported %}No reasons in the last 7 days.{% else %}This VoIPmonitor schema has no reason columns — enable <code>cdr_reason_string_enable = yes</code> in voipmonitor.conf to use this filter.{% endif %}</span>
+        {% endif %}
+      </div>
+    </details>
   </div>
 
   <div class="filter-actions">
@@ -247,6 +271,7 @@
       <th class="num">:port</th>
       <th class="num">dur</th>
       <th class="num">SIP</th>
+      <th>reason</th>
       <th class="num">MOS</th>
       <th class="num">lost (a/b)</th>
       <th>sensor</th>
@@ -274,13 +299,14 @@
       <td class="num">{{ c.dst_port_str }}</td>
       <td class="num">{% if let Some(v) = c.duration %}{{ v }}s{% endif %}</td>
       <td class="num">{% if let Some(v) = c.last_sip_response_num %}{{ v }}{% endif %}</td>
+      <td><span class="reason-text" title="{{ c.reason }}">{{ c.reason }}</span></td>
       <td class="num">{{ c.mos_str }}</td>
       <td class="num">{{ c.a_lost.unwrap_or(0) }} / {{ c.b_lost.unwrap_or(0) }}</td>
       <td>{{ c.id_sensor.unwrap_or(0) }}</td>
       <td><a href="{{ base_path }}/cdr/{{ c.id }}">view</a></td>
     </tr>
     {% else %}
-    <tr><td colspan="14" class="muted center">No CDRs match the current filter.</td></tr>
+    <tr><td colspan="15" class="muted center">No CDRs match the current filter.</td></tr>
     {% endfor %}
   </tbody>
 </table>

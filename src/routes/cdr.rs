@@ -176,6 +176,9 @@ pub struct DistinctView {
     pub sensor_ids: Vec<DistinctItem>,
     pub src_ips: Vec<DistinctItem>,
     pub dst_ips: Vec<DistinctItem>,
+    /// Distinct termination-reason texts (chips in the "Reason(s)"
+    /// filter section).
+    pub reasons: Vec<DistinctItem>,
     /// Total selected across all fields, for the header badge.
     pub total_selected: usize,
 }
@@ -195,6 +198,7 @@ impl DistinctView {
         selected_dst_ips: &[String],
         selected_sip_codes: &[u16],
         selected_sensor_ids: &[u16],
+        selected_reasons: &[String],
     ) -> Self {
         // The selected-set comparison is by textual IP representation
         // (`"1.2.3.4"` or `"2001:db8::1"`) so the same string the
@@ -233,15 +237,31 @@ impl DistinctView {
                 is_checked: selected_sensor_ids.contains(v),
             })
             .collect();
+        // The reason filter is a case-insensitive *substring* match,
+        // so a chip counts as checked when the operator's typed
+        // pattern is contained in the chip's text ("normal" lights up
+        // "Normal clearing").
+        let reasons: Vec<DistinctItem> = d
+            .reasons
+            .iter()
+            .map(|v| DistinctItem {
+                value: v.clone(),
+                is_checked: selected_reasons.iter().any(|s| {
+                    !s.is_empty() && v.to_lowercase().contains(&s.to_lowercase())
+                }),
+            })
+            .collect();
         let total_selected = src_ips.iter().filter(|i| i.is_checked).count()
             + dst_ips.iter().filter(|i| i.is_checked).count()
             + sip_codes.iter().filter(|i| i.is_checked).count()
-            + sensor_ids.iter().filter(|i| i.is_checked).count();
+            + sensor_ids.iter().filter(|i| i.is_checked).count()
+            + reasons.iter().filter(|i| i.is_checked).count();
         Self {
             sip_codes,
             sensor_ids,
             src_ips,
             dst_ips,
+            reasons,
             total_selected,
         }
     }
@@ -273,17 +293,30 @@ pub struct FiltersView {
     pub dst_port_str: String,
     /// Comma-separated input shown in the form.
     pub id_sensor_str: String,
+    /// Comma-separated termination-reason patterns shown in the form
+    /// (e.g. "busy,no answer").
+    pub reason_str: String,
+    /// Comma-separated numeric Q.850 cause codes shown in the form
+    /// (e.g. "16,17").
+    pub reason_cause_str: String,
     /// Resolved display strings for the multi-select summary headers.
     pub src_ip_display: String,
     pub dst_ip_display: String,
     pub sip_code_display: String,
     pub id_sensor_display: String,
+    /// Resolved display string for the termination-reason filter.
+    pub reason_display: String,
+    /// False when the live VoIPmonitor schema has no termination-reason
+    /// columns at all (VoIPmonitor only writes them when
+    /// `cdr_reason_string_enable = yes`). The UI then disables the
+    /// reason inputs and explains why.
+    pub reason_supported: bool,
     pub yesterday_from: String,
     pub yesterday_to: String,
 }
 
 impl FiltersView {
-    fn from(f: &CdrFilters, tz: chrono::FixedOffset) -> Self {
+    fn from(f: &CdrFilters, tz: chrono::FixedOffset, reason_supported: bool) -> Self {
         use chrono::Utc;
         let now = Utc::now().with_timezone(&tz);
         let yesterday = now.date_naive().pred_opt().unwrap();
@@ -291,6 +324,14 @@ impl FiltersView {
         let dst_ip = f.dst_ip.clone().unwrap_or_default();
         let sip_code = f.sip_code.clone().unwrap_or_default();
         let id_sensor = f.id_sensor.clone().unwrap_or_default();
+        let reason = f.reason.clone().unwrap_or_default();
+        let reason_cause = f.reason_cause.clone().unwrap_or_default();
+        let reason_display = match (reason.is_empty(), reason_cause.is_empty()) {
+            (true, true) => "any".to_string(),
+            (false, false) => format!("{reason} · {reason_cause}"),
+            (false, true) => reason.clone(),
+            (true, false) => reason_cause.clone(),
+        };
         Self {
             from_str: f.from.map(dt_input).unwrap_or_default(),
             to_str: f.to.map(dt_input).unwrap_or_default(),
@@ -332,6 +373,10 @@ impl FiltersView {
                 .collect::<Vec<_>>()
                 .join(","),
             id_sensor_str: id_sensor,
+            reason_str: reason,
+            reason_cause_str: reason_cause,
+            reason_display,
+            reason_supported,
             yesterday_from: format!("{}T00:00", yesterday),
             yesterday_to: format!("{}T23:59", yesterday),
         }
@@ -380,6 +425,12 @@ impl FiltersView {
         }
         if !self.id_sensor_str.is_empty() {
             parts.push(("id_sensor".into(), self.id_sensor_str.clone()));
+        }
+        if !self.reason_str.is_empty() {
+            parts.push(("reason".into(), self.reason_str.clone()));
+        }
+        if !self.reason_cause_str.is_empty() {
+            parts.push(("reason_cause".into(), self.reason_cause_str.clone()));
         }
         let qs = parts
             .iter()
@@ -450,11 +501,19 @@ pub async fn cdr_list(
                 *state.ip_shape,
                 tz,
                 state.config.db_tz_offset_secs,
+                &state.reason_schema,
             ),
         ),
         crate::error::with_query_timeout(
             timeout,
-            cdr::distinct_values(&state.pool, 7, 100, tz, state.config.db_tz_offset_secs),
+            cdr::distinct_values(
+                &state.pool,
+                7,
+                100,
+                tz,
+                state.config.db_tz_offset_secs,
+                &state.reason_schema,
+            ),
         ),
     );
     let page = page_result?;
@@ -464,6 +523,7 @@ pub async fn cdr_list(
         &normalized.dst_ips,
         &normalized.sip_codes,
         &normalized.sensor_ids,
+        &normalized.reason_patterns,
     );
 
     // These four URLs are built server-side and handed to the template
@@ -471,7 +531,7 @@ pub async fn cdr_list(
     // template's `{{ base_path }}` interpolation only covers the URLs
     // it writes out literally.
     let base = &state.config.base_path;
-    let view = FiltersView::from(&filters, tz);
+    let view = FiltersView::from(&filters, tz, state.reason_schema.supports_any());
     let export_url = format!("{}/cdr/export.csv{}", base.as_str(), view.export_query());
     // Same filter, different endpoint — the <noscript> fallback "Download
     // zip of all matching" link. Built server-side so the template can
@@ -585,14 +645,21 @@ pub async fn cdr_detail(
     // so the page still renders — the RTP panel is omitted (it hides
     // itself when every leg is unpopulated). One warning per process is
     // plenty; we don't want to spam the log every page load.
+    let schema = &state.reason_schema;
     let full_select = format!(
-        "SELECT {} FROM cdr WHERE ID = ? LIMIT 1",
-        cdr::CDR_FULL_SELECT_COLUMNS,
+        "SELECT {} FROM {} WHERE cdr.ID = ? LIMIT 1",
+        cdr::cdr_select_columns(schema),
+        cdr::cdr_from_clause(schema),
     );
     // Fallback for installs where some RTP columns are missing —
     // pre-`a_mos_lqo_mult10` schema. The minimal SELECT still satisfies
     // sqlx's `FromRow` derive because every remaining column on
     // CdrRow is Option<_> — sqlx fills missing columns with None.
+    //
+    // The termination-reason columns are selected as NULL literals:
+    // `CdrRow` has those fields, and sqlx's derive requires every
+    // field to be present in the result set (a missing column is a
+    // hard `ColumnNotFound` error, even for `Option` fields).
     //
     // NOTE: this assumes the live cdr table at minimum has all the
     // pre-RTP columns. If a column in that minimal set is also
@@ -602,7 +669,9 @@ pub async fn cdr_detail(
     let minimal_select = "SELECT ID AS `id`, calldate, callend, duration, connect_duration, \
                            caller, callername, called, sipcallerip, sipcalledip, \
                            lastSIPresponseNum AS `last_sip_response_num`, \
-                           mos_min_mult10, a_lost, b_lost, id_sensor \
+                           mos_min_mult10, a_lost, b_lost, id_sensor, \
+                           NULL AS reason_q850_text, NULL AS reason_sip_text, \
+                           NULL AS reason_q850_cause, NULL AS reason_sip_cause \
                       FROM cdr WHERE ID = ? LIMIT 1";
     let row_result = crate::error::with_query_timeout(
         timeout,
@@ -776,6 +845,36 @@ pub async fn cdr_detail(
         })
         .collect();
 
+    // Termination reason, rendered as one primary string plus the
+    // raw flavours in parentheses — "Normal clearing (Q.850: Normal
+    // clearing · SIP: Call completed normally · cause 16)". The
+    // primary string is the Q.850 text (or the SIP text / bare cause
+    // when the Q.850 text is missing) — see `CdrSummary::reason`.
+    let reason_html = {
+        let mut s = if cdr.reason.is_empty() {
+            "-".to_string()
+        } else {
+            html_escape(&cdr.reason)
+        };
+        let mut details: Vec<String> = Vec::new();
+        if !cdr.reason_q850_text.is_empty() && cdr.reason_q850_text != cdr.reason {
+            details.push(format!("Q.850: {}", html_escape(&cdr.reason_q850_text)));
+        }
+        if !cdr.reason_sip_text.is_empty() {
+            details.push(format!("SIP: {}", html_escape(&cdr.reason_sip_text)));
+        }
+        if let Some(c) = cdr.reason_q850_cause {
+            details.push(format!("cause {c}"));
+        }
+        if !details.is_empty() {
+            s.push_str(&format!(
+                " <span class=\"muted small\">({})</span>",
+                details.join(" · ")
+            ));
+        }
+        s
+    };
+
     let body = format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>CDR #{id}</title>
@@ -839,6 +938,7 @@ function toggleSipBody(btn) {{
     <tr><th>called</th><td>{called}</td></tr>
     <tr><th>duration</th><td>{duration}s</td></tr>
     <tr><th>last SIP</th><td>{sip}</td></tr>
+    <tr><th>reason</th><td>{reason}</td></tr>
     <tr><th>src IP</th><td>{srcip}</td></tr>
     <tr><th>dst IP</th><td>{dstip}</td></tr>
     <tr><th>MOS</th><td>{mos}</td></tr>
@@ -875,6 +975,7 @@ function toggleSipBody(btn) {{
         called = cdr.called.clone().unwrap_or_default(),
         duration = cdr.duration.unwrap_or(0),
         sip = cdr.last_sip_response_num.unwrap_or(0),
+        reason = reason_html,
         srcip = cdr.src_ip_str,
         dstip = cdr.dst_ip_str,
         mos = if cdr.mos_str.is_empty() { "-".to_string() } else { cdr.mos_str },
@@ -964,8 +1065,9 @@ pub async fn rtp_chart_json(
     // single-column lookup.
     let row = sqlx::query_as::<_, cdr::CdrRow>(
         &format!(
-            "SELECT {} FROM cdr WHERE ID = ? LIMIT 1",
-            cdr::CDR_FULL_SELECT_COLUMNS
+            "SELECT {} FROM {} WHERE cdr.ID = ? LIMIT 1",
+            cdr::cdr_select_columns(&state.reason_schema),
+            cdr::cdr_from_clause(&state.reason_schema)
         ),
     )
     .bind(id)
@@ -1080,8 +1182,9 @@ pub async fn cdr_audio_wav(
 
     let row = sqlx::query_as::<_, cdr::CdrRow>(
         &format!(
-            "SELECT {} FROM cdr WHERE ID = ? LIMIT 1",
-            cdr::CDR_FULL_SELECT_COLUMNS
+            "SELECT {} FROM {} WHERE cdr.ID = ? LIMIT 1",
+            cdr::cdr_select_columns(&state.reason_schema),
+            cdr::cdr_from_clause(&state.reason_schema)
         ),
     )
     .bind(id)
@@ -2376,7 +2479,7 @@ pub struct BatchCsvRequest {
 
 /// CSV header bytes — sent once at the top of every CSV response.
 const CSV_HEADER: &[u8] =
-    b"id,calldate,callend,duration,caller,called,last_sip,mos,id_sensor\n";
+    b"id,calldate,callend,duration,caller,called,last_sip,reason,reason_q850_cause,mos,id_sensor\n";
 
 /// Build the streaming CSV `Response` from a `Vec<CdrSummary>` (already
 /// resolved + in output order). The summaries are formatted into rows
@@ -2465,6 +2568,7 @@ pub async fn cdr_export_csv(
         *state.ip_shape,
         tz.local_minus_utc(),
         state.config.db_tz_offset_secs,
+        &state.reason_schema,
     );
     // Move `tz` into the spawn so each row can be converted to the
     // operator's resolved offset before formatting. Without this the
@@ -2589,6 +2693,7 @@ pub async fn cdr_export_csv_batch(
             csv_batch_limit(&state),
             *state.ip_shape,
             state.config.db_tz_offset_secs,
+            &state.reason_schema,
         )
         .await?
     } else {
@@ -2625,6 +2730,7 @@ pub async fn cdr_export_csv_batch(
         cdr_ids,
         tz,
         state.config.db_tz_offset_secs,
+        &state.reason_schema,
     )
     .await?;
     let mut summaries: Vec<CdrSummary> = Vec::with_capacity(cdr_ids.len());
@@ -2690,6 +2796,13 @@ pub(crate) fn build_filters(q: &SingleParams, params: &QueryParams) -> CdrFilter
             merge_csv(params.all("dst_port")).as_deref(),
         ),
         id_sensor: merge_csv(params.all("id_sensor")).filter(|s| !s.is_empty()),
+        // Termination reason — free-text patterns and/or the numeric
+        // Q.850 cause codes. Repeated keys (`?reason=busy&reason=normal`)
+        // AND a comma-joined single key (`?reason=busy,normal`) both
+        // work: `merge_csv` collapses them into one canonical CSV
+        // string, which `CdrFilters::normalized()` splits again.
+        reason: merge_csv(params.all("reason")).filter(|s| !s.is_empty()),
+        reason_cause: merge_csv(params.all("reason_cause")).filter(|s| !s.is_empty()),
         page: parse_opt(q.page.as_deref()),
         page_size: parse_opt(q.page_size.as_deref()),
     }
@@ -2856,14 +2969,19 @@ fn parse_csv_u16(s: Option<&str>) -> Vec<u16> {
 
 fn csv_field(s: &Option<String>) -> String {
     match s {
-        Some(v) => {
-            if v.contains(',') || v.contains('"') || v.contains('\n') {
-                format!("\"{}\"", v.replace('"', "\"\""))
-            } else {
-                v.clone()
-            }
-        }
+        Some(v) => csv_text(v),
         None => String::new(),
+    }
+}
+
+/// CSV-escape a plain string. Quotes the value when it contains a
+/// comma, a double quote or a newline — the reason text ("Call
+/// forwarded, not answered") hits that case regularly.
+fn csv_text(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }
 
@@ -2873,7 +2991,7 @@ fn csv_field(s: &Option<String>) -> String {
 /// without spinning up a DB.
 fn format_csv_line(s: &CdrSummary) -> String {
     format!(
-        "{},{},{},{},{},{},{},{},{}\n",
+        "{},{},{},{},{},{},{},{},{},{},{}\n",
         s.id,
         s.calldate.format("%Y-%m-%d %H:%M:%S"),
         s.callend.format("%Y-%m-%d %H:%M:%S"),
@@ -2881,6 +2999,8 @@ fn format_csv_line(s: &CdrSummary) -> String {
         csv_field(&s.caller),
         csv_field(&s.called),
         s.last_sip_response_num.unwrap_or(0),
+        csv_text(&s.reason),
+        s.reason_q850_cause.unwrap_or(0),
         s.mos_str,
         s.id_sensor.unwrap_or(0),
     )
@@ -3704,6 +3824,90 @@ mod tz_label_tests {
 }
 
 #[cfg(test)]
+mod reason_filter_tests {
+    //! The multi-value termination-reason filter on `GET /`:
+    //! repeated `reason=` / `reason_cause=` keys, comma-joined values,
+    //! and the round-trip through the export query string (which the
+    //! CSV export and the "zip of all matching" button both reuse).
+
+    use super::*;
+
+    fn filters_from(raw: &str) -> crate::cdr::CdrFilters {
+        let params = parse_query_params(raw);
+        let q = SingleParams::default();
+        build_filters(&q, &params)
+    }
+
+    /// `?reason=busy&reason=normal` — repeated keys are merged.
+    #[test]
+    fn repeated_reason_keys_are_merged() {
+        let f = filters_from("reason=busy&reason=normal%20clearing");
+        assert_eq!(f.reason.as_deref(), Some("busy,normal clearing"));
+        let n = f.normalized(chrono::FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.reason_patterns, vec!["busy", "normal clearing"]);
+    }
+
+    /// `?reason=busy,normal` — one key, comma-joined values.
+    #[test]
+    fn comma_joined_reason_values_are_split() {
+        let f = filters_from("reason=busy,normal");
+        let n = f.normalized(chrono::FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.reason_patterns, vec!["busy", "normal"]);
+    }
+
+    /// The numeric Q.850 causes work the same way.
+    #[test]
+    fn reason_cause_values_are_parsed() {
+        let f = filters_from("reason_cause=16&reason_cause=17,18");
+        let n = f.normalized(chrono::FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.reason_causes, vec![16, 17, 18]);
+    }
+
+    /// No reason filter → no filter at all (not an empty-string
+    /// pattern that would match every row).
+    #[test]
+    fn absent_reason_filter_is_none() {
+        let f = filters_from("caller=123");
+        assert!(f.reason.is_none());
+        assert!(f.reason_cause.is_none());
+        let n = f.normalized(chrono::FixedOffset::east_opt(0).unwrap());
+        assert!(n.reason_patterns.is_empty());
+        assert!(n.reason_causes.is_empty());
+    }
+
+    /// The export query string carries the reason filter, so the CSV
+    /// export and the "zip of all matching" button apply the same
+    /// filter as the page.
+    #[test]
+    fn export_query_carries_the_reason_filter() {
+        let mut raw = crate::cdr::CdrFilters::default();
+        raw.reason = Some("busy,normal".into());
+        raw.reason_cause = Some("17".into());
+        let view = FiltersView::from(&raw, chrono::FixedOffset::east_opt(0).unwrap(), true);
+        let qs = view.export_query();
+        assert!(qs.contains("reason=busy%2Cnormal"), "qs = {qs}");
+        // `url_encode` percent-encodes every non-alphanumeric byte,
+        // `_` included — the key still decodes back to `reason_cause`.
+        assert!(qs.contains("reason%5Fcause=17"), "qs = {qs}");
+        let params = parse_query_params(&qs);
+        assert_eq!(params.first("reason_cause").as_deref(), Some("17"));
+    }
+
+    /// The filter panel reports whether the live schema can actually
+    /// resolve reasons — the UI greys the inputs out otherwise.
+    #[test]
+    fn filters_view_reports_reason_support() {
+        let view = FiltersView::from(
+            &crate::cdr::CdrFilters::default(),
+            chrono::FixedOffset::east_opt(0).unwrap(),
+            false,
+        );
+        assert!(!view.reason_supported);
+        assert_eq!(view.reason_display, "any");
+    }
+}
+
+#[cfg(test)]
 mod csv_tests {
     //! Pure-function tests for the CSV exporter helpers. The
     //! streaming Response builder needs a tokio runtime + axum
@@ -3744,6 +3948,11 @@ mod csv_tests {
             a_lost: Some(0),
             b_lost: Some(2),
             id_sensor: Some(1),
+            reason: String::new(),
+            reason_q850_text: String::new(),
+            reason_sip_text: String::new(),
+            reason_q850_cause: None,
+            reason_sip_cause: None,
             rtp_a: RtpLeg::default(),
             rtp_b: RtpLeg::default(),
         }
@@ -3768,8 +3977,30 @@ mod csv_tests {
         let line = format_csv_line(&s);
         assert_eq!(
             line,
-            "123,2026-09-25 14:30:00,2026-09-25 14:30:42,42,+15551234567,+15559876543,200,4.2,1\n"
+            "123,2026-09-25 14:30:00,2026-09-25 14:30:42,42,+15551234567,+15559876543,200,,0,4.2,1\n"
         );
+    }
+
+    /// The termination reason is part of the CSV export — both the
+    /// human-readable text and the numeric Q.850 cause. A reason text
+    /// containing a comma must be quoted so the column count stays
+    /// right.
+    #[test]
+    fn format_csv_line_carries_the_termination_reason() {
+        let mut s = mk_summary(5, Some("+15551234567"), Some("+15559876543"));
+        s.reason = "Call forwarded, not answered".into();
+        s.reason_q850_text = "Call forwarded, not answered".into();
+        s.reason_q850_cause = Some(16);
+        let line = format_csv_line(&s);
+        assert!(
+            line.contains("\"Call forwarded, not answered\""),
+            "reason with comma must be quoted: {line}"
+        );
+        assert!(line.contains(",16,"), "Q.850 cause column: {line}");
+        // 11 columns: id, calldate, callend, duration, caller, called,
+        // last_sip, reason, reason_q850_cause, mos, id_sensor — plus
+        // one extra split because the quoted reason contains a comma.
+        assert_eq!(line.split(',').count(), 12);
     }
 
     #[test]
@@ -3781,13 +4012,15 @@ mod csv_tests {
         s.mos_str = String::new();
         s.id_sensor = None;
         let line = format_csv_line(&s);
-        // 9 columns: id, calldate, callend, duration, caller, called,
-        // last_sip, mos, id_sensor — even with all optionals empty.
+        // 11 columns: id, calldate, callend, duration, caller, called,
+        // last_sip, reason, reason_q850_cause, mos, id_sensor — even
+        // with all optionals empty.
         // Note: `mos_str` is rendered as an empty cell (None-like),
-        // while numeric optionals (`last_sip_response_num`, `id_sensor`)
-        // fall back to 0 via `unwrap_or(0)`. That's the contract both
-        // the GET streaming path and the POST batch path share.
-        assert_eq!(line.split(',').count(), 9);
+        // while numeric optionals (`last_sip_response_num`,
+        // `reason_q850_cause`, `id_sensor`) fall back to 0 via
+        // `unwrap_or(0)`. That's the contract both the GET streaming
+        // path and the POST batch path share.
+        assert_eq!(line.split(',').count(), 11);
         // Numeric optionals (`last_sip_response_num`, `id_sensor`) fall
         // back to 0 via `unwrap_or(0)`. That's the contract both the GET
         // streaming path and the POST batch path share.
@@ -3820,7 +4053,7 @@ mod csv_tests {
         // the drift is loud.
         assert_eq!(
             std::str::from_utf8(CSV_HEADER).unwrap().trim_end(),
-            "id,calldate,callend,duration,caller,called,last_sip,mos,id_sensor"
+            "id,calldate,callend,duration,caller,called,last_sip,reason,reason_q850_cause,mos,id_sensor"
         );
         assert!(CSV_HEADER.ends_with(b"\n"));
     }

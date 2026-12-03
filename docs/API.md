@@ -201,6 +201,8 @@ defaults give "today's CDRs, page 1, 50 per page".
 | `mos_min`, `mos_max` | `0.0 .. 5.0` | |
 | `duration_min`, `duration_max` | seconds | |
 | `id_sensor` | CSV | VoIPmonitor sensor IDs |
+| `reason` | CSV / repeated | termination-reason text — case-insensitive substring, OR-ed across values; matched against both the Q.850 and the SIP-protocol reason text |
+| `reason_cause` | CSV / repeated | numeric Q.850 cause codes — exact match (`16` = normal clearing, `17` = user busy, `18` = no answer, `21` = call rejected) |
 | `page` | integer | default 1 |
 | `page_size` | integer | default 50, max 500 |
 | `tz_offset_hours` | `-12..14` | overrides session TZ for this URL only |
@@ -226,6 +228,47 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
 curl -fsS -H "Authorization: Bearer $TOKEN" \
   "$HOST/?caller_in=alice,bob,carol&called_in=491234567,491234568"
 ```
+
+#### Termination reason
+
+The CDR list shows a **reason** column — why the call ended. VoIPmonitor
+stores it as an FK into its `cdr_reason` lookup table
+(`cdr.reason_q850_text_id` / `cdr.reason_sip_text_id`), plus the
+numeric causes (`cdr.reason_q850_cause`, `cdr.reason_sip_cause`).
+
+The app probes the live schema at boot. If the operator's install has
+the columns (VoIPmonitor writes them only when
+`cdr_reason_string_enable = yes` is set in `voipmonitor.conf`), the
+reason column and the reason filters work. If not, the column renders
+empty and the reason filters are ignored (a warning lands in the log)
+— the app never breaks with "Unknown column".
+
+Two filters, both multi-value:
+
+| Param | Semantics |
+|---|---|
+| `reason` | free text, case-insensitive substring, OR-ed across values; each value is matched against the Q.850 reason text **and** the SIP-protocol reason text |
+| `reason_cause` | numeric Q.850 cause codes, exact match |
+
+```bash
+# Calls that ended "busy" — any reason whose text contains "busy"
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$HOST/?reason=busy"
+
+# Several reasons at once (repeated keys or comma-joined, both work)
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$HOST/?reason=busy&reason=no%20answer"
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$HOST/?reason=busy,no%20answer"
+
+# By numeric cause instead of by text
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$HOST/?reason_cause=16,17"
+```
+
+The reason filter travels with every other query parameter: the CSV
+export, the "all matching" batch-PCAP download and the paginated links
+all carry it.
 
 The same query string also powers the CSV export, the new "all matching"
 batch-PCAP download, and the pre-fetched adjacent pages in the
@@ -278,9 +321,9 @@ automatically; non-G.711 legs get no player at all.
 ### `GET /cdr/export.csv`
 
 Stream the matching CDRs as CSV. Same filter params as `/`. Output
-columns: `id, calldate, callend, duration, caller, called,
-last_sip, mos, id_sensor`. Capped by `CSV_EXPORT_LIMIT` (10,000 by
-default; per-request `?csv_limit=N` overrides).
+columns: `id, calldate, callend, duration, caller, called, last_sip,
+reason, reason_q850_cause, mos, id_sensor`. Capped by `CSV_EXPORT_LIMIT`
+(10,000 by default; per-request `?csv_limit=N` overrides).
 
 ```bash
 curl -fsS -b cookies.txt "$HOST/cdr/export.csv?from=2026-09-25T00:00&to=2026-09-25T23:59" \

@@ -5,7 +5,7 @@ use sqlx::MySqlPool;
 use crate::auth::session::SessionUser;
 use crate::auth::token::TokenStore;
 use crate::config::Config;
-use crate::db::IpColumnShape;
+use crate::db::{IpColumnShape, ReasonSchema};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -18,6 +18,13 @@ pub struct AppState {
     /// Drives the read/write SQL for every IP-shaped column in
     /// `cdr` / `sip_msg` — see `cdr::ip::IpAddr` for the Rust side.
     pub ip_shape: Arc<IpColumnShape>,
+    /// Cached at boot via [`crate::db::detect_reason_schema`].
+    /// Tells the CDR queries whether the live schema carries the
+    /// termination-reason columns (`cdr.reason_q850_text_id` …) and
+    /// the `cdr_reason` lookup table. When unsupported, the reason
+    /// column renders empty and the reason filter is skipped —
+    /// instead of every query failing with "Unknown column".
+    pub reason_schema: Arc<ReasonSchema>,
 }
 
 impl AppState {
