@@ -48,7 +48,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::{
-        password,
         session::SessionUser,
         token::{SessionUserSnapshot, TokenEntry, MAX_TTL_SECS},
     },
@@ -107,12 +106,22 @@ pub async fn create_token(
     State(state): State<AppState>,
     Json(req): Json<CreateTokenRequest>,
 ) -> AppResult<Response> {
-    // Verify the password. `verify_login` already normalises the username
-    // lookup + bcrypt/MD5 handling — we don't need to duplicate that.
-    let verified = password::verify_login(&state.pool, &req.username, &req.password)
-        .await?
-        .ok_or(AppError::Unauthorized)?;
-    let user = verified.user;
+    // Verify the password. `authenticate` already normalises the
+    // username lookup + bcrypt/MD5 handling and falls back to the
+    // directory when one is configured — we don't need to duplicate
+    // that here.
+    let user = match crate::auth::authenticate(
+        &state.pool,
+        state.config.ad.as_ref(),
+        &req.username,
+        &req.password,
+    )
+    .await?
+    {
+        crate::auth::AuthOutcome::Ok(user) => user,
+        crate::auth::AuthOutcome::Denied => return Err(AppError::Unauthorized),
+        crate::auth::AuthOutcome::NotAuthorised => return Err(AppError::Forbidden),
+    };
 
     // Cap the TTL. A typo in a config file shouldn't mint a 1000-year
     // token, so we clamp to a sane upper bound regardless of what the

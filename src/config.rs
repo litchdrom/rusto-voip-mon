@@ -47,6 +47,15 @@ pub struct Config {
     /// query, etc.) is allowed to run before the client gets a 504 and
     /// the connection is released back to the pool. 0 disables the cap.
     pub query_timeout_secs: u64,
+    /// Active Directory / LDAP settings. `None` when `AD_URL` is not
+    /// set -- the normal case, where only the local `users` table is
+    /// consulted.
+    ///
+    /// A *misconfigured* directory is a boot error, not a silent
+    /// "disabled": an operator who set `AD_URL` expects directory
+    /// logins to work, and quietly falling back to local-only auth
+    /// would hide that.
+    pub ad: Option<crate::auth::ldap::AdConfig>,
     /// URL path prefix the app is served under, e.g. `/app` when it
     /// sits behind a reverse proxy that maps `https://host/app/` onto
     /// it. Empty (the default) means "served at the root".
@@ -103,6 +112,8 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            ad: crate::auth::ldap::AdConfig::from_env()
+                .map_err(|e| anyhow::anyhow!("AD configuration error: {e}"))?,
         })
     }
 

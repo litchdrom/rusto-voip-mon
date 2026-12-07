@@ -9,10 +9,7 @@ use axum::Form;
 use serde::Deserialize;
 
 use crate::{
-    auth::{
-        password,
-        session::{encode_cookie, SessionUser, COOKIE_NAME, TTL_SECS},
-    },
+    auth::session::{encode_cookie, SessionUser, COOKIE_NAME, TTL_SECS},
     error::AppResult,
     state::AppState,
 };
@@ -27,6 +24,10 @@ pub struct LoginTemplate {
     pub error: Option<String>,
     pub next: Option<String>,
     pub user: Option<SessionUser>,
+    /// True when a directory (Active Directory / LDAP) is configured.
+    /// The page then says so, instead of pointing at the VoIPmonitor
+    /// password only.
+    pub ad_enabled: bool,
 }
 
 pub async fn login_form(
@@ -52,6 +53,7 @@ pub async fn login_form(
         error: None,
         next: q.next,
         user: None,
+        ad_enabled: state.config.ad.is_some(),
     };
     let body = tmpl.render().unwrap_or_else(|e| {
         tracing::error!(error = ?e, "login template render failed");
@@ -100,36 +102,37 @@ pub async fn login_submit(
 ) -> AppResult<Response> {
     // Single source of truth for "is this (username, password) valid?".
     // The token endpoint (`POST /auth/tokens`) uses the same helper so
-    // a future change to password rules / blocking applies to both
-    // paths at once. Returns Ok(None) for any failure — bad username,
-    // wrong password, blocked, expired — so the caller can show one
-    // "invalid credentials" message and not leak which check failed.
-    let verified = match password::verify_login(
+    // a future change to password rules / blocking / directory
+    // fallback applies to both paths at once.
+    let session = match crate::auth::authenticate(
         &state.pool,
+        state.config.ad.as_ref(),
         &form.username,
         &form.password,
     )
     .await?
     {
-        Some(v) => v,
-        None => {
+        crate::auth::AuthOutcome::Ok(user) => user,
+        crate::auth::AuthOutcome::Denied => {
             return Ok(render_login_error(
                 "Invalid username or password",
                 form.next,
                 StatusCode::UNAUTHORIZED,
                 state.config.base_path.as_str(),
+                state.config.ad.is_some(),
+            ));
+        }
+        crate::auth::AuthOutcome::NotAuthorised => {
+            return Ok(render_login_error(
+                "Your account is not authorised for this application",
+                form.next,
+                StatusCode::UNAUTHORIZED,
+                state.config.base_path.as_str(),
+                state.config.ad.is_some(),
             ));
         }
     };
 
-    if verified.hash_was_legacy_md5 {
-        tracing::warn!(
-            user_id = verified.user.user_id,
-            "user is using legacy unsalted-MD5 password hash; consider rotating"
-        );
-    }
-
-    let session = verified.user;
     let value = encode_cookie(&session, state.config.cookie_secret.as_bytes());
     let cookie_header = format_set_cookie(
         COOKIE_NAME,
@@ -345,12 +348,14 @@ fn render_login_error(
     next: Option<String>,
     status: StatusCode,
     base_path: &str,
+    ad_enabled: bool,
 ) -> Response {
     let tmpl = LoginTemplate {
         base_path: base_path.to_string(),
         error: Some(msg.into()),
         next,
         user: None,
+        ad_enabled,
     };
     let body = tmpl.render().unwrap_or_else(|e| {
         tracing::error!(error = ?e, "login template render failed");

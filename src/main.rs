@@ -360,6 +360,7 @@ mod tests {
             tz_offset_secs: 0,
             db_tz_offset_secs: 0,
             query_timeout_secs: 30,
+            ad: None,
             base_path: crate::paths::BasePath::parse(base_path),
         }
     }

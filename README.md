@@ -17,6 +17,9 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
 
 - **Auth**
   - Reuses VoIPmonitor's `users` table (legacy MD5 + modern bcrypt hashes)
+  - Optional **Active Directory / LDAP** login — the local table stays the
+    source of truth for permissions, AD answers the credential check.
+    Group-gated, auto-provisioning, TLS by default (StartTLS or `ldaps://`)
   - Bearer tokens (`POST /auth/tokens`) for `curl` / CI / scripts — 90-day
     default TTL, list + revoke from the UI
 - **CDR list** (`GET /`)
@@ -161,6 +164,22 @@ VoIPmonitor host. `docker-compose.yml` shows the wiring.
 | `DATABASE_URL` | **yes** | — | `mysql://user:pass@host:3306/voipmonitor` (read-only user recommended) |
 | `PCAP_DIR` | no | `/var/spool/voipmonitor` | VoIPmonitor pcap spool root |
 | `APP_COOKIE_SECRET` | **yes** | — | 32+ random bytes — `openssl rand -hex 32` |
+| `AD_URL` | no | *(empty)* | Turns Active Directory login on. `ldaps://host:636` (preferred) or `ldap://host:389`. Empty → local `users` table only. |
+| `AD_BASE_DN` | with `AD_URL` | — | Search root, e.g. `DC=example,DC=com` |
+| `AD_BIND_DN` | with `AD_URL` | — | Service account used for the search bind (AD refuses anonymous searches) |
+| `AD_BIND_PASSWORD` | with `AD_URL` | — | Service account password |
+| `AD_USER_FILTER` | no | `(&(objectClass=user)(sAMAccountName={username}))` | Search filter. Must contain the literal `{username}`. |
+| `AD_USERNAME_ATTR` | no | `sAMAccountName` | Attribute that holds the login name |
+| `AD_GROUP_DN` | no | *(empty)* | When set, only members of this group may log in (nested groups count) |
+| `AD_DOMAIN` | no | *(empty)* | AD DNS domain — lets `user@example.com` be accepted as a login name |
+| `AD_START_TLS` | no | `yes` | Upgrade a plain `ldap://` connection with StartTLS |
+| `AD_ALLOW_INSECURE` | no | `no` | Permit a plain `ldap://` connection with no TLS (cleartext credentials) |
+| `AD_NO_TLS_VERIFY` | no | `no` | Skip certificate verification. Lab only — logs a warning at boot. |
+| `AD_AUTO_PROVISION` | no | `yes` | Create a local `users` row for an AD account that has none. `no` → unknown AD accounts are refused. |
+| `AD_PROVISION_IS_ADMIN` | no | `no` | `is_admin` given to a freshly provisioned account |
+| `AD_PROVISION_CAN_CDR` | no | `yes` | `can_cdr` given to a freshly provisioned account |
+| `AD_PROVISION_CAN_PCAP` | no | `yes` | `can_pcap` given to a freshly provisioned account |
+| `AD_TIMEOUT_SECS` | no | `10` | Per-operation LDAP timeout |
 | `CSV_EXPORT_LIMIT` | no | `10000` | Hard cap on rows per CSV download. Per-request override `?csv_limit=N`. |
 | `APP_TZ_OFFSET_SECS` | no | `0` | Default operator-display TZ (seconds from UTC). Shifts the "today" window, label, and per-operator fallback. Whole-hour zones: `28800` for UTC+8, `-18000` for UTC-5. Half/quarter-hour zones also supported: `19800` for IST (UTC+5:30), `20700` for Nepal (UTC+5:45), `45900` for Chatham (UTC+12:45). Range `-43200..=50400`. Operators can override per-session from the topbar TZ selector. |
 | `APP_DB_TZ_OFFSET_SECS` | no | `0` | TZ offset, in **seconds**, of the **stored** `calldate` values in the VoIPmonitor DB. Default 0 because the standard VoIPmonitor convention is to store `DATETIME` in UTC. Set non-zero only when your MySQL session is configured for server-local time (e.g. `19800` for IST +5:30 storage, `28800` for UTC+8 wall-clock, `-18000` for US Eastern). Range `-43200..=50400`. Conversion is applied at the SQL→view boundary so all displayed times are in the operator's chosen TZ; the inverse shift is applied at the filter-bind layer so naive `from`/`to` filter bounds stay in operator-TZ semantics end-to-end. |
@@ -336,6 +355,48 @@ Honored permission flags:
 | `can_pcap` | PCAP download endpoints. NULL or `0` → 403 on `/pcap/:id` and `/pcap/batch`. |
 | `blocked`, `password_expired` | Login rejected if either is set. |
 
+### Active Directory login
+
+Set `AD_URL` (plus `AD_BASE_DN`, `AD_BIND_DN`, `AD_BIND_PASSWORD`) and the
+app also accepts directory credentials. The local `users` table stays the
+source of truth for **who may use the app and with which permissions** — AD
+only answers "is this password correct?".
+
+The flow, per login attempt:
+
+1. The local `users` table is checked first (existing behaviour, unchanged).
+2. On failure, the app binds as the service account, searches for the user
+   with `AD_USER_FILTER`, then binds **as the user** with the submitted
+   password. The search only finds the DN; the user bind is the actual
+   authentication.
+3. The AD account is mapped onto a local `users` row:
+   * **row exists** → its `is_admin` / `can_cdr` / `can_pcap` bits apply, and
+     a `blocked` row blocks the AD login too;
+   * **no row, `AD_AUTO_PROVISION=yes`** → a row is created with the
+     provisioning permissions and a random, unusable local password (the AD
+     password is never stored);
+   * **no row, `AD_AUTO_PROVISION=no`** → refused with *"Your account is not
+     authorised for this application"*.
+
+Both the browser form (`POST /login`) and the API token endpoint
+(`POST /auth/tokens`) go through the same code path.
+
+**Operator notes**
+
+* A **misconfigured** directory is a boot error, not a silent fallback — an
+  operator who set `AD_URL` expects directory logins to work.
+* Plain `ldap://` without StartTLS is refused at boot unless
+  `AD_ALLOW_INSECURE=yes`. Use `ldaps://` where you can.
+* The username is LDAP-escaped (RFC 4515) before it goes into the filter,
+  an empty password is refused before any network call (an LDAP bind with an
+  empty password is an *unauthenticated* bind and succeeds), and every
+  failure returns the same *"Invalid username or password"* message — the
+  login page cannot be used to enumerate AD accounts.
+* `AD_GROUP_DN` uses `LDAP_MATCHING_RULE_IN_CHAIN`, so a user in a nested
+  sub-group of the required group still passes.
+* Directory-provisioned accounts need `INSERT` on the `users` table — see the
+  grant notes in `docs/sensor-updates.md`.
+
 ## Project layout
 
 ```
@@ -349,6 +410,7 @@ src/
   auth/
     mod.rs
     password.rs     # dual MD5/bcrypt verification + verify_login()
+    ldap.rs         # Active Directory client (bind, search, group check)
     session.rs      # signed-cookie session (base64-url JSON + HMAC)
     token.rs        # bearer-token store (in-memory, HMAC-signed ids)
   cdr/

@@ -84,6 +84,12 @@ rand = "0.8"
 # headers and gives us a clean &[u8] view of the SIP payload.
 etherparse = "0.21"
 
+# Active Directory / LDAP login. `tls-rustls-ring` gives us LDAPS and
+# StartTLS with a pure-Rust TLS stack (no OpenSSL on the target box),
+# and `ring` is the crypto provider rustls needs. The default
+# `tls-native` feature is off on purpose — it would pull OpenSSL in.
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

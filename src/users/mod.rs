@@ -31,9 +31,25 @@ use serde::Serialize;
 use sqlx::{MySqlPool, Row};
 
 use crate::{
-    auth::password::{detect, HashFormat},
+    auth::{
+        ldap::{AdConfig, AdUser},
+        password::{detect, HashFormat},
+        session::SessionUser,
+    },
     error::{AppError, AppResult},
 };
+
+/// How an authenticated directory user maps onto a local `users` row.
+#[derive(Debug)]
+pub enum AdMapping {
+    /// A local row was found (or created) and the user may log in.
+    Mapped(SessionUser),
+    /// A local row exists but is blocked -- the operator revoked the
+    /// account, so the directory credential does not help.
+    Blocked,
+    /// No local row and auto-provisioning is off.
+    NotProvisioned,
+}
 
 /// One row of the `users` table, projected down to what the
 /// operator-facing UI shows. Password hash is deliberately omitted
@@ -322,6 +338,97 @@ pub async fn update(pool: &MySqlPool, id: i32, edit: &ParsedUserEdit) -> AppResu
         .rows_affected()
     };
     Ok(affected)
+}
+
+/// Map an authenticated directory user onto a local `users` row.
+///
+/// The local table stays the source of truth for permissions:
+///   * a row that already exists is used as-is (its `is_admin` /
+///     `can_cdr` / `can_pcap` bits decide what the operator can do),
+///     and a `blocked` row blocks the directory login too;
+///   * no row and `AD_AUTO_PROVISION` on -> a row is created with the
+///     provisioning permissions and a random, unusable local password
+///     (the AD password is never stored anywhere);
+///   * no row and auto-provisioning off -> the login is refused.
+///
+/// The lookup is case-insensitive because AD's `sAMAccountName` is:
+/// `Alice` and `alice` are the same account there.
+pub async fn map_ad_user(
+    pool: &MySqlPool,
+    ad_user: &AdUser,
+    ad: &AdConfig,
+) -> AppResult<AdMapping> {
+    let row = sqlx::query(
+        "SELECT id, username, is_admin, can_cdr, can_pcap, blocked \
+           FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+    )
+    .bind(&ad_user.username)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = row {
+        let id: i32 = row.try_get("id")?;
+        let username: String = row.try_get("username")?;
+        let is_admin: bool = row.try_get::<i8, _>("is_admin").map(|v| v != 0)?;
+        let can_cdr: bool = row
+            .try_get::<Option<i8>, _>("can_cdr")
+            .map(|v| v.unwrap_or(0) != 0)?;
+        let can_pcap: bool = row
+            .try_get::<Option<i8>, _>("can_pcap")
+            .map(|v| v.unwrap_or(0) != 0)?;
+        let blocked: bool = row
+            .try_get::<Option<i8>, _>("blocked")
+            .map(|v| v.unwrap_or(0) != 0)?;
+        if blocked {
+            return Ok(AdMapping::Blocked);
+        }
+        return Ok(AdMapping::Mapped(SessionUser::new(
+            id as u32,
+            username,
+            is_admin,
+            can_cdr,
+            can_pcap,
+        )));
+    }
+
+    if !ad.auto_provision {
+        return Ok(AdMapping::NotProvisioned);
+    }
+
+    // The provisioned account gets a random local password, so the
+    // local login path can never be used for it -- only the directory
+    // credential works. An admin can still set a local password later
+    // if they want to.
+    let hash = hash_password(&random_secret()).map_err(AppError::Internal)?;
+    let res = sqlx::query(
+        "INSERT INTO users \
+            (username, password, is_admin, can_cdr, can_pcap, blocked, password_expired) \
+         VALUES (?, ?, ?, ?, ?, 0, 0)",
+    )
+    .bind(&ad_user.username)
+    .bind(&hash)
+    .bind(if ad.provision_is_admin { 1_i8 } else { 0_i8 })
+    .bind(if ad.provision_can_cdr { 1_i8 } else { 0_i8 })
+    .bind(if ad.provision_can_pcap { 1_i8 } else { 0_i8 })
+    .execute(pool)
+    .await?;
+
+    Ok(AdMapping::Mapped(SessionUser::new(
+        res.last_insert_id() as u32,
+        ad_user.username.clone(),
+        ad.provision_is_admin,
+        ad.provision_can_cdr,
+        ad.provision_can_pcap,
+    )))
+}
+
+/// A 32-byte random hex string. Used as the (unusable) local password
+/// of a directory-provisioned account.
+fn random_secret() -> String {
+    use rand::RngCore;
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
 }
 
 /// Reset just the password. Used by the per-row "Reset password"

@@ -86,6 +86,12 @@ Browser login. Form-encoded `username` + `password` (and optional `next`
 for the redirect target). On success, sets the session cookie and
 redirects to `next` or `/`.
 
+When the app is configured for Active Directory (`AD_URL`), the same form
+also accepts directory credentials: the local `users` table is checked
+first, and on failure the app falls back to the directory. The account
+must still map onto a local `users` row (see the README section
+*Active Directory login*).
+
 ```bash
 curl -fsS -c cookies.txt -X POST $HOST/login \
      -d 'username=admin' -d 'password=admin' -d 'next=/'
@@ -139,6 +145,9 @@ Request body:
 | `password` | yes | |
 | `label` | no | human-readable, shown in `GET /auth/tokens` |
 | `ttl_seconds` | no | default 90 days, clamped to `[60, 5 years]` |
+
+Active Directory credentials work here too when `AD_URL` is configured —
+the endpoint uses the same credential check as `POST /login`.
 
 Response 200:
 
