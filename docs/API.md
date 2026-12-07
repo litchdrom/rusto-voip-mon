@@ -357,18 +357,18 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
 
 #### Media timeline panel
 
-The CDR detail page renders that chart as the **Media timeline** panel,
-with three additions on top of the jitter / MOS lines:
+The CDR detail page renders that chart as the **Media timeline** panel:
 
-- the **voice spectrogram** of the selected leg, drawn semi-transparent
-  behind the lines (logarithmic frequency axis, 100 Hz .. 4 kHz). It is
-  computed in the browser from the leg's own WAV, so it costs the
-  server nothing;
+- above the jitter / MOS curves sits a **spectrogram band** with one
+  row per leg (A on top, B below). Every row is drawn with the chart's
+  own time scale, so the same second is at the same x in both rows and
+  the two streams can be compared directly. The rows are computed in
+  the browser from each leg's own WAV (logarithmic frequency axis,
+  100 Hz .. 4 kHz), so they cost the server nothing. Only the legs
+  with decodable G.711 audio get a row;
 - a **play / stop button** that plays every G.711 leg of the call at
   once, with a marker on the timeline showing the playback position of
-  the running stream;
-- an **A / B selector** for the spectrogram — only the legs with
-  decodable G.711 audio get one.
+  the running stream.
 
 ### `GET /cdr/export.csv`
 

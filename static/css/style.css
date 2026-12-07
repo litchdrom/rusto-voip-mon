@@ -981,10 +981,12 @@ table.rtp-audio th {
   font-size: 10px;
 }
 
-/* Media-timeline chart panel (MOS + jitter line graph). */
+/* Media-timeline chart panel (MOS + jitter line graph). The canvas
+   carries the spectrogram band on top and the curves below it, so it
+   is taller than a plain line chart. */
 .rtp-chart-container {
   position: relative;
-  height: 260px;
+  height: 460px;
   margin: 12px 0;
 }
 .rtp-chart-container canvas {
@@ -992,8 +994,7 @@ table.rtp-audio th {
   border-radius: 6px;
 }
 
-/* Media timeline controls: play/stop, playback position, and the
-   spectrogram leg picker. */
+/* Media timeline controls: play/stop and the playback position. */
 .media-controls {
   display: flex;
   align-items: center;
@@ -1011,17 +1012,6 @@ table.rtp-audio th {
 #media-position {
   font-variant-numeric: tabular-nums;
   min-width: 110px;
-}
-.media-leg-pick {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-}
-.media-leg-pick label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
 }
 .media-hint {
   margin: 2px 0 0;

@@ -55,10 +55,11 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   the media timeline. The detail page renders a player per G.711 leg —
   legs on other codecs get no player rather than a dead button.
 - **Media timeline** on the CDR detail page — the jitter / MOS chart
-  with the **voice spectrogram** of the selected leg drawn
-  semi-transparent behind the lines (computed in the browser from the
-  leg's WAV, logarithmic frequency axis), a **play / stop button** that
-  plays every G.711 leg of the call at once, and a marker on the
+  with a **spectrogram band** above it: one row per leg (A on top, B
+  below), all drawn on the same time axis so the streams can be
+  compared second by second (computed in the browser from each leg's
+  own WAV, logarithmic frequency axis). Plus a **play / stop button**
+  that plays every G.711 leg of the call at once, and a marker on the
   timeline showing the playback position of the running stream.
 - **PCAP download**
   - `GET /pcap/:cdr_id` — single merged SIP + RTP pcap, streamed
@@ -388,7 +389,7 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     ports shown as columns in the CDR list
   - MOS timeline + RTP stats chart on CDR detail (`GET /cdr/:id/rtp-chart.json`,
     per-leg jitter / MOS / loss / jitter / one-way delay from the on-disk RTP pcap),
-    with the voice spectrogram behind it and a playback marker on it
+    with a per-leg spectrogram band above it and a playback marker on it
   - sngrep-style call-flow diagram on CDR detail (phase boxes, proportional
     widths, worst-response-code colouring)
   - SIP message timeline sourced from the merged pcap archive when available,

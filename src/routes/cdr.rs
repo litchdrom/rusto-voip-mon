@@ -2219,13 +2219,18 @@ const MEDIA_TIMELINE_JS: &str = r##"
   const empty = document.getElementById('rtp-chart-empty');
   const playBtn = document.getElementById('media-play-all');
   const posLabel = document.getElementById('media-position');
-  const legInputs = Array.prototype.slice.call(
-    document.querySelectorAll('input[name="spec-leg"]'));
+  // The spectrogram band above the chart holds one row per leg, so
+  // every stream is visible at the same time.
+  const SPEC_BAND_PX = 150;
 
   // ---- shared state ------------------------------------------------
   let chart = null;
-  // The spectrogram image plus the timeline span it covers.
-  let spec = null;
+  // One spectrogram per leg: the image plus the timeline span it
+  // covers. Both are drawn in the band above the chart, on the same
+  // time axis.
+  const specs = { a: null, b: null };
+  // Endpoint of each leg, for the row label.
+  const legLabels = { a: '', b: '' };
   // Playback position on the timeline, in seconds. null = not playing.
   let playheadSec = null;
   // Per-leg media start on the shared timeline.
@@ -2433,26 +2438,79 @@ const MEDIA_TIMELINE_JS: &str = r##"
     const img = buildSpectrogram(audio, 1000, 160);
     if (!img) return null;
     const start = leg === 'a' ? timeline.aStart : timeline.bStart;
-    return { canvas: img, startSec: start, endSec: start + audio.duration };
+    const spec = { canvas: img, startSec: start, endSec: start + audio.duration };
+    specs[leg] = spec;
+    return spec;
+  }
+
+  // ---- spectrogram band ---------------------------------------------
+  // The band sits ABOVE the chart's plot area -- the chart reserves
+  // the space with `layout.padding.top` -- and holds one row per leg.
+  // Every row is drawn with the chart's own x scale, so the same
+  // second sits at the same x in each row and the legs can be
+  // compared directly.
+  function specRows() {
+    const ls = legs();
+    if (!ls.length) return [];
+    const top = 3;
+    const bottom = SPEC_BAND_PX - 3;
+    const gap = 5;
+    const h = (bottom - top - gap * (ls.length - 1)) / ls.length;
+    return ls.map(function(l, i) {
+      return {
+        leg: l.leg,
+        y0: top + i * (h + gap),
+        y1: top + i * (h + gap) + h,
+        ip: legLabels[l.leg] || ''
+      };
+    });
+  }
+
+  function drawSpecBand(c) {
+    if (!c.scales.x) return;
+    const rows = specRows();
+    if (!rows.length) return;
+    const ctx = c.ctx;
+    const area = c.chartArea;
+    rows.forEach(function(row) {
+      ctx.save();
+      // Row background, so a leg without decodable media still reads
+      // as an empty lane instead of disappearing.
+      ctx.fillStyle = 'rgba(255,255,255,0.035)';
+      ctx.fillRect(area.left, row.y0, area.right - area.left, row.y1 - row.y0);
+      const spec = specs[row.leg];
+      if (spec) {
+        const x0 = c.scales.x.getPixelForValue(spec.startSec);
+        const x1 = c.scales.x.getPixelForValue(spec.endSec);
+        if (x1 > x0) {
+          ctx.globalAlpha = 0.90;
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(spec.canvas, x0, row.y0, x1 - x0, row.y1 - row.y0);
+        }
+      }
+      ctx.restore();
+      // The leg label, on a small dark plate so it stays readable
+      // over the spectrogram.
+      const text = row.leg.toUpperCase() + (row.ip ? ' · ' + row.ip : '');
+      ctx.save();
+      ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.textBaseline = 'middle';
+      const w = ctx.measureText(text).width;
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(area.left + 3, row.y0 + 3, w + 8, 15);
+      ctx.fillStyle = '#e6e9ef';
+      ctx.fillText(text, area.left + 7, row.y0 + 11);
+      ctx.restore();
+    });
   }
 
   // ---- chart overlay plugin ----------------------------------------
-  // Draws the spectrogram behind the data (beforeDatasetsDraw) and the
-  // playback marker on top of it (afterDatasetsDraw).
+  // Draws the spectrogram band (beforeDatasetsDraw) and the playback
+  // marker on top of it (afterDatasetsDraw).
   const overlayPlugin = {
     id: 'vmMediaOverlay',
     beforeDatasetsDraw: function(c) {
-      if (!spec || !c.scales.x) return;
-      const area = c.chartArea;
-      const x0 = c.scales.x.getPixelForValue(spec.startSec);
-      const x1 = c.scales.x.getPixelForValue(spec.endSec);
-      if (!(x1 > x0)) return;
-      const ctx = c.ctx;
-      ctx.save();
-      ctx.globalAlpha = 0.40;
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(spec.canvas, x0, area.top, x1 - x0, area.bottom - area.top);
-      ctx.restore();
+      drawSpecBand(c);
     },
     afterDatasetsDraw: function(c) {
       if (playheadSec === null || !c.scales.x) return;
@@ -2464,7 +2522,8 @@ const MEDIA_TIMELINE_JS: &str = r##"
       ctx.strokeStyle = '#f472b6';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(px, area.top);
+      // From the top of the spectrogram band down through the curves.
+      ctx.moveTo(px, 0);
       ctx.lineTo(px, area.bottom);
       ctx.stroke();
       ctx.restore();
@@ -2562,13 +2621,6 @@ const MEDIA_TIMELINE_JS: &str = r##"
     });
   }
 
-  function selectedLeg() {
-    const checked = legInputs.filter(function(i) { return i.checked; })[0];
-    if (checked) return checked.value;
-    const ls = legs();
-    return ls.length ? ls[0].leg : 'a';
-  }
-
   // The playback controls are wired right away, not after the chart
   // arrives: they must work even when the chart itself fails to load
   // (a missing pcap, a CDN hiccup). The per-leg start offsets come
@@ -2648,12 +2700,20 @@ const MEDIA_TIMELINE_JS: &str = r##"
           maintainAspectRatio: false,
           animation: false,
           interaction: { mode: 'index', intersect: false },
-          // The spectrogram is painted behind the lines — the chart's
-          // own background must stay transparent for it to show.
+          // The chart's own background must stay transparent so the
+          // spectrogram band shows through.
           backgroundColor: 'rgba(0,0,0,0)',
+          // Reserve the top of the canvas for the spectrogram band.
+          // The band and the plot area then share one x scale.
+          layout: { padding: { top: SPEC_BAND_PX } },
           scales: {
             x: {
               type: 'linear',
+              // One fixed axis for the curves and for every
+              // spectrogram row: 0 is the first RTP packet of the
+              // call, the end is the end of the media.
+              min: 0,
+              max: Math.max(timeline.duration, 1),
               title: { display: true, text: 'time (s from first RTP packet)' },
             },
             y: {
@@ -2670,7 +2730,9 @@ const MEDIA_TIMELINE_JS: &str = r##"
             },
           },
           plugins: {
-            legend: { labels: { color: '#e6e9ef' } },
+            // At the bottom: the top of the canvas belongs to the
+            // spectrogram band.
+            legend: { position: 'bottom', labels: { color: '#e6e9ef' } },
             tooltip: {
               callbacks: {
                 title: function(items) {
@@ -2689,21 +2751,15 @@ const MEDIA_TIMELINE_JS: &str = r##"
         empty.hidden = false;
       }
 
-      // Spectrogram for the selected leg, painted behind the chart.
-      const leg = selectedLeg();
-      loadSpectrogram(leg).then(function(img) {
-        if (!img) return;
-        spec = img;
-        redraw();
-      });
-
-      // The spectrogram leg picker.
-      legInputs.forEach(function(input) {
-        input.addEventListener('change', function() {
-          loadSpectrogram(input.value).then(function(img) {
-            spec = img;
-            redraw();
-          });
+      // One spectrogram row per leg — both legs are loaded and drawn
+      // on the same time axis, so the streams can be compared second
+      // by second.
+      legLabels.a = data.a_leg_label || '';
+      legLabels.b = data.b_leg_label || '';
+      ['a', 'b'].forEach(function(leg) {
+        if (!audioFor(leg)) return;
+        loadSpectrogram(leg).then(function(img) {
+          if (img) redraw();
         });
       });
     })
@@ -2728,8 +2784,9 @@ const MEDIA_TIMELINE_JS: &str = r##"
 /// the operator can compare upstream vs downstream behaviour at a
 /// glance — the classic "is it the network or the codec?" question.
 ///
-/// Behind the lines sits the voice spectrogram of the selected leg,
-/// and a marker shows where the running audio is.
+/// Above the lines sits the voice spectrogram of every leg, one row
+/// each on the same time axis, and a marker shows where the running
+/// audio is.
 fn render_rtp_chart_panel(
     base_path: &str,
     cdr_id: u64,
@@ -2751,10 +2808,6 @@ fn render_rtp_chart_panel(
     // No playable leg at all -> hide the button instead of showing a
     // control that could only ever fail.
     let play_hidden = if has_a || has_b { "" } else { " hidden" };
-    let a_checked = if has_a { " checked" } else { "" };
-    let b_checked = if !has_a && has_b { " checked" } else { "" };
-    let a_disabled = if has_a { "" } else { " disabled" };
-    let b_disabled = if has_b { "" } else { " disabled" };
     format!(
         "<h2>Media timeline</h2>\
          <p class=\"muted small\">\
@@ -2767,21 +2820,18 @@ fn render_rtp_chart_panel(
              ▶ Play all streams\
            </button>\
            <span id=\"media-position\" class=\"muted small\">—</span>\
-           <span class=\"media-leg-pick\">\
-             <span class=\"muted small\">spectrogram:</span>\
-             <label><input type=\"radio\" name=\"spec-leg\" value=\"a\"{a_checked}{a_disabled}> A leg</label>\
-             <label><input type=\"radio\" name=\"spec-leg\" value=\"b\"{b_checked}{b_disabled}> B leg</label>\
-           </span>\
+           <span class=\"muted small\">spectrogram: every leg, one row each, same time axis</span>\
          </div>\
          <div class=\"rtp-chart-container\">\
-           <canvas id=\"rtp-chart\" height=\"240\" aria-label=\"RTP jitter / MOS timeline\"></canvas>\
+           <canvas id=\"rtp-chart\" height=\"440\" aria-label=\"RTP jitter / MOS timeline\"></canvas>\
            <p id=\"rtp-chart-empty\" class=\"muted small\" hidden>\
              No RTP packets found in the on-disk pcap archive.\
            </p>\
          </div>\
          <p class=\"muted small media-hint\">\
-           Background: voice spectrogram of the selected leg (frequency on the\
-           vertical axis, logarithmic scale). The pink marker is the playback\
+           Above the chart: the voice spectrogram of every leg, one row each\
+           (A on top, B below) on the same time axis — frequency on the\
+           vertical axis, logarithmic scale. The pink marker is the playback\
            position of the running stream.\
          </p>\
          <script>{js}</script>",
