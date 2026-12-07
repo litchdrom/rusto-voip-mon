@@ -145,6 +145,12 @@ pub fn write_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 /// renegotiated mid-call (or carries a mix of media and comfort
 /// noise) still produces the audio it can.
 ///
+/// The samples are placed at their **wall-clock** positions (the pcap
+/// arrival times), so the recording runs in real time: a pause in the
+/// stream becomes silence of the same length instead of being squeezed
+/// out. That is what keeps the playback marker on the media timeline
+/// pointing at the second you are actually hearing.
+///
 /// Returns `None` when the payload type is not G.711, or when there
 /// is no media at all — the caller then omits the player rather than
 /// shipping an empty file.
@@ -169,38 +175,47 @@ pub fn encode_wav_from_rtp(packets: &[RtpPacket], payload_type: u8) -> Option<Ve
         return None;
     }
 
-    // Average media samples per packet — used to size the silence we
-    // insert for dropped packets.
-    let total_samples: usize = media.iter().map(|p| p.payload.len()).sum();
-    let avg_samples = (total_samples / media.len()).max(1);
-
-    let mut samples: Vec<i16> = Vec::with_capacity(total_samples);
-    let mut prev_seq: Option<u16> = None;
-
+    // Wall-clock placement. The older implementation concatenated the
+    // packets and filled *sequence-number* gaps with silence: gapless
+    // but time-compressed, so a pause in the stream (a hold, a
+    // one-way stretch) was squeezed out and the audio drifted ahead
+    // of the call it came from. Placing every packet at its arrival
+    // time puts the recording and the media timeline on one clock.
+    let rate = G711_SAMPLE_RATE as f64;
+    let base_secs = media
+        .iter()
+        .map(|p| p.arrival_secs)
+        .fold(f64::INFINITY, f64::min);
+    // A single packet's gap is capped so a corrupt timestamp cannot
+    // blow the file up into megabytes of silence.
+    const MAX_GAP_SECS: f64 = 10.0;
+    let mut cursor_secs = 0.0f64;
+    let mut positions: Vec<usize> = Vec::with_capacity(media.len());
+    let mut total_samples = 0usize;
     for p in &media {
-        // Gap fill. RTP sequence numbers increment by one per packet,
-        // so a jump means packets were lost in transit. Without this
-        // the recording would be time-compressed — the player would
-        // run the surviving audio faster than it was spoken, which
-        // is the classic "chipmunk" artefact and makes a lossy call
-        // much harder to follow than the real thing.
-        //
-        // `wrapping_sub` handles the 16-bit sequence wraparound
-        // (65535 -> 0), and a huge jump means an SSRC change or a
-        // sequence reset rather than loss, so we cap the fill.
-        if let Some(prev) = prev_seq {
-            let lost = p.seq.wrapping_sub(prev.wrapping_add(1));
-            // Up to 200 missing packets (4 seconds at 20 ms ptime)
-            // is treated as loss; beyond that it's a stream reset.
-            if lost > 0 && lost <= 200 {
-                samples.extend(std::iter::repeat(0i16).take(lost as usize * avg_samples));
-            }
-        }
-        prev_seq = Some(p.seq);
+        let offset = (p.arrival_secs - base_secs).max(0.0);
+        // Never move the cursor backwards — a reordered packet is
+        // placed at the position it would have had, not before the
+        // audio that followed it.
+        cursor_secs = cursor_secs.max(offset.min(cursor_secs + MAX_GAP_SECS));
+        let idx = (cursor_secs * rate).round() as usize;
+        positions.push(idx);
+        total_samples = total_samples.max(idx + p.payload.len());
+    }
 
+    let mut samples: Vec<i16> = vec![0i16; total_samples];
+    for (p, idx) in media.iter().zip(positions.into_iter()) {
         match payload_type {
-            PT_PCMU => samples.extend(p.payload.iter().map(|&b| decode_ulaw(b))),
-            PT_PCMA => samples.extend(p.payload.iter().map(|&b| decode_alaw(b))),
+            PT_PCMU => {
+                for (i, &b) in p.payload.iter().enumerate() {
+                    samples[idx + i] = decode_ulaw(b);
+                }
+            }
+            PT_PCMA => {
+                for (i, &b) in p.payload.iter().enumerate() {
+                    samples[idx + i] = decode_alaw(b);
+                }
+            }
             _ => unreachable!("is_wav_capable already filtered this"),
         }
     }
@@ -226,6 +241,15 @@ mod tests {
             payload_type: pt,
             payload,
         }
+    }
+
+    /// A packet with an explicit sequence number and arrival time —
+    /// the arrival time is what places the samples on the timeline.
+    fn pkt_at(pt: u8, seq: u16, arrival_secs: f64, payload: Vec<u8>) -> RtpPacket {
+        let mut p = pkt(pt, payload);
+        p.seq = seq;
+        p.arrival_secs = arrival_secs;
+        p
     }
 
     #[test]
@@ -356,27 +380,28 @@ mod tests {
     }
 
     #[test]
-    fn dropped_packets_are_filled_with_silence() {
-        // Two packets 20ms apart at 8 kHz = 160 samples each.
-        // A sequence jump of 3 means 2 packets were lost in between
-        // (seq 1 -> seq 4 is a gap of 2 missing packets).
-        let mut a = pkt(0, vec![0xFF; 160]);
-        a.seq = 1;
-        let mut b = pkt(0, vec![0xFF; 160]);
-        b.seq = 4;
+    fn a_gap_in_the_stream_becomes_silence() {
+        // Two packets 60 ms apart at 8 kHz = 160 samples each. The
+        // first packet covers the first 20 ms, the second starts at
+        // 60 ms — so 40 ms of silence sit between them. The recording
+        // runs in real time, which is what keeps it lined up with the
+        // media timeline.
+        let a = pkt_at(0, 1, 0.0, vec![0xFF; 160]);
+        let b = pkt_at(0, 4, 0.06, vec![0xFF; 160]);
         let wav = encode_wav_from_rtp(&[a, b], 0).expect("must produce a wav");
-        // 44-byte header + (160 + 2*160 + 160) samples * 2 bytes
-        assert_eq!(wav.len(), 44 + 4 * 160 * 2);
+        // 44-byte header + (160 + 320 + 160) samples * 2 bytes
+        assert_eq!(wav.len(), 44 + 640 * 2);
     }
 
     #[test]
-    fn a_sequence_reset_is_not_treated_as_loss() {
-        // seq 60000 -> seq 10 is a wraparound/reset, not 60000
-        // lost packets. The gap fill must not blow the file up.
-        let mut a = pkt(0, vec![0xFF; 160]);
-        a.seq = 60000;
-        let mut b = pkt(0, vec![0xFF; 160]);
-        b.seq = 10;
+    fn sequence_numbers_do_not_affect_the_placement() {
+        // A sequence reset (60000 -> 10) used to look like 60000 lost
+        // packets and filled the recording with silence. The timeline
+        // is driven by the arrival clock now, so the sequence number
+        // is irrelevant: the two packets land 20 ms apart and the file
+        // holds exactly their two payloads.
+        let a = pkt_at(0, 60000, 0.0, vec![0xFF; 160]);
+        let b = pkt_at(0, 10, 0.02, vec![0xFF; 160]);
         let wav = encode_wav_from_rtp(&[a, b], 0).expect("must produce a wav");
         // Only the two real packets — no silence inserted.
         assert_eq!(wav.len(), 44 + 2 * 160 * 2);
@@ -384,10 +409,8 @@ mod tests {
 
     #[test]
     fn contiguous_packets_produce_no_silence() {
-        let mut a = pkt(0, vec![0xFF; 160]);
-        a.seq = 1;
-        let mut b = pkt(0, vec![0xFF; 160]);
-        b.seq = 2;
+        let a = pkt_at(0, 1, 0.0, vec![0xFF; 160]);
+        let b = pkt_at(0, 2, 0.02, vec![0xFF; 160]);
         let wav = encode_wav_from_rtp(&[a, b], 0).expect("must produce a wav");
         assert_eq!(wav.len(), 44 + 2 * 160 * 2);
     }
@@ -430,8 +453,8 @@ mod tests {
             pkt.extend_from_slice(&0u16.to_be_bytes());
             pkt.extend_from_slice(rtp);
 
-            pcap.extend_from_slice(&(1_700_000_000u32 + i as u32).to_le_bytes());
-            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+            pcap.extend_from_slice(&(i as u32 * 20_000).to_le_bytes());
             pcap.extend_from_slice(&incl_len.to_le_bytes());
             pcap.extend_from_slice(&incl_len.to_le_bytes());
             pcap.extend_from_slice(&pkt);

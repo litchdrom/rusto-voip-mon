@@ -327,14 +327,20 @@ pub struct CdrSummary {
     pub a_lost: Option<u32>,
     pub b_lost: Option<u32>,
     pub id_sensor: Option<u16>,
-    /// Termination reason as shown in the list's "reason" column.
-    /// Prefers the Q.850 (ISDN) text ("Normal clearing"), falls back
-    /// to the SIP-protocol text ("Call completed normally"), then to
-    /// the bare numeric cause ("16"). Empty string when the call has
-    /// no recorded reason — or when the live schema has no reason
+    /// Termination reason as shown in the list's "reason" column:
+    /// the numeric cause and its description side by side — "16 ·
+    /// Normal clearing". The Q.850 (ISDN) pair wins when the sniffer
+    /// recorded a real description for it, else the SIP-protocol pair,
+    /// else the bare numeric cause ("16"). Empty string when the call
+    /// has no recorded reason — or when the live schema has no reason
     /// columns at all (VoIPmonitor only writes them when
     /// `cdr_reason_string_enable = yes`).
     pub reason: String,
+    /// Hover title for the reason cell: both flavours with their
+    /// numeric causes ("Q.850: 16 · Normal clearing | SIP: 486 · Busy
+    /// Here"). The list cell itself stays compact — the tooltip is
+    /// where the detail lives.
+    pub reason_title: String,
     /// The raw Q.850 reason text, without the fallbacks. Empty string
     /// when unknown.
     pub reason_q850_text: String,
@@ -365,6 +371,55 @@ pub fn is_placeholder_reason(s: &str) -> bool {
         Some(head) => head.trim().parse::<i32>().is_ok(),
         None => false,
     }
+}
+
+/// Render one termination-reason pair as "cause · text" — the numeric
+/// Q.850 / SIP cause and its description next to each other.
+///
+/// The cause is `None` when the live schema has no cause column; the
+/// text is empty when VoIPmonitor only stored a placeholder ("16
+/// (text missing)"), in which case the number alone is the honest
+/// answer. Either one alone is rendered on its own.
+pub fn format_reason_pair(cause: Option<i32>, text: &str) -> String {
+    let text = text.trim();
+    match cause {
+        Some(c) if !text.is_empty() => format!("{c} \u{00b7} {text}"),
+        Some(c) => c.to_string(),
+        None if !text.is_empty() => text.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Build the hover title for the reason cell: both flavours, each
+/// with its own numeric cause.
+///
+/// A flavour is listed when it has a real description *or* a numeric
+/// cause — the placeholder text ("16 (text missing)") is dropped
+/// because it only repeats the number next to it.
+fn build_reason_title(
+    q850_cause: Option<i32>,
+    q850_text: &str,
+    q850_real: bool,
+    sip_cause: Option<i32>,
+    sip_text: &str,
+    sip_real: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if q850_real || q850_cause.is_some() {
+        let text = if q850_real { q850_text } else { "" };
+        parts.push(format!(
+            "Q.850: {}",
+            format_reason_pair(q850_cause, text)
+        ));
+    }
+    if sip_real || sip_cause.is_some() {
+        let text = if sip_real { sip_text } else { "" };
+        parts.push(format!(
+            "SIP: {}",
+            format_reason_pair(sip_cause, text)
+        ));
+    }
+    parts.join(" | ")
 }
 
 /// Display strings for a per-leg bundle. Built lazily in the
@@ -574,10 +629,11 @@ impl CdrSummary {
         let reason_sip_text = row.reason_sip_text.unwrap_or_default();
         let reason_q850_cause = row.reason_q850_cause;
         let reason_sip_cause = row.reason_sip_cause;
-        // One string for the list column: the Q.850 text when the
-        // sniffer recorded a real one, else the SIP-protocol text, else
-        // the bare numeric cause — "16" still tells an operator
-        // "normal clearing" even when the lookup text is missing.
+        // One string for the list column: the numeric cause AND its
+        // text side by side — "16 · Normal clearing". The number alone
+        // is the only usable information on installs whose lookup
+        // table holds placeholders, and the text alone hides the code
+        // an operator needs to correlate with a provider's report.
         //
         // VoIPmonitor's lookup table is often full of placeholders for
         // the causes it has no localized text for ("16 (text missing)").
@@ -586,21 +642,32 @@ impl CdrSummary {
         // cause is shown instead.
         let q850_real = !reason_q850_text.is_empty() && !is_placeholder_reason(&reason_q850_text);
         let sip_real = !reason_sip_text.is_empty() && !is_placeholder_reason(&reason_sip_text);
-        let reason = if q850_real {
-            reason_q850_text.clone()
+        let (primary_cause, primary_text) = if q850_real {
+            (reason_q850_cause, reason_q850_text.as_str())
         } else if sip_real {
-            reason_sip_text.clone()
-        } else if let Some(c) = reason_q850_cause {
-            c.to_string()
-        } else if let Some(c) = reason_sip_cause {
-            c.to_string()
-        } else if !reason_q850_text.is_empty() {
-            // Only a placeholder and no numeric cause to fall back on
-            // — show it as stored rather than nothing.
-            reason_q850_text.clone()
+            (reason_sip_cause, reason_sip_text.as_str())
         } else {
-            reason_sip_text.clone()
+            (reason_q850_cause.or(reason_sip_cause), "")
         };
+        let reason = format_reason_pair(primary_cause, primary_text);
+        // Only a placeholder and no numeric cause to fall back on —
+        // show it as stored rather than nothing.
+        let reason = if reason.is_empty() && !reason_q850_text.is_empty() {
+            reason_q850_text.clone()
+        } else if reason.is_empty() && !reason_sip_text.is_empty() {
+            reason_sip_text.clone()
+        } else {
+            reason
+        };
+        // The hover title keeps both flavours with their numbers.
+        let reason_title = build_reason_title(
+            reason_q850_cause,
+            &reason_q850_text,
+            q850_real,
+            reason_sip_cause,
+            &reason_sip_text,
+            sip_real,
+        );
         Self {
             id: row.id,
             // Interpret the stored value as wall-clock in `db_tz_secs`,
@@ -647,6 +714,7 @@ impl CdrSummary {
             reason_q850_cause,
             reason_sip_cause,
             reason,
+            reason_title,
             rtp_a,
             rtp_b,
         }
@@ -2870,12 +2938,13 @@ mod reason_tests {
         assert_eq!(s.reason_q850_text, "16 (text missing)");
     }
 
-    /// A real reason text is shown as-is.
+    /// A real reason text is shown next to its numeric cause.
     #[test]
-    fn real_reason_text_is_shown_unchanged() {
+    fn real_reason_text_is_shown_next_to_the_cause() {
         let row = mk_row_with_reason(Some("NORMAL_CLEARING"), None, Some(16));
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
-        assert_eq!(s.reason, "NORMAL_CLEARING");
+        assert_eq!(s.reason, "16 \u{00b7} NORMAL_CLEARING");
+        assert_eq!(s.reason_title, "Q.850: 16 \u{00b7} NORMAL_CLEARING");
     }
 
     /// The placeholder detector only accepts the numeric form.
@@ -2917,23 +2986,30 @@ mod reason_tests {
 
     /// `CdrSummary::from_row` picks the Q.850 text for the display
     /// column, falling back to the SIP text and then to the bare
-    /// numeric cause.
+    /// numeric cause. The number is always shown next to the text.
     #[test]
     fn summary_reason_prefers_q850_then_sip_then_cause() {
         let row = mk_row_with_reason(Some("Normal clearing"), Some("Call completed"), Some(16));
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
-        assert_eq!(s.reason, "Normal clearing");
+        assert_eq!(s.reason, "16 \u{00b7} Normal clearing");
         assert_eq!(s.reason_q850_text, "Normal clearing");
         assert_eq!(s.reason_sip_text, "Call completed");
         assert_eq!(s.reason_q850_cause, Some(16));
+        // The hover title carries both flavours.
+        assert_eq!(
+            s.reason_title,
+            "Q.850: 16 \u{00b7} Normal clearing | SIP: Call completed"
+        );
 
         let row = mk_row_with_reason(None, Some("Call completed"), None);
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
         assert_eq!(s.reason, "Call completed");
+        assert_eq!(s.reason_title, "SIP: Call completed");
 
         let row = mk_row_with_reason(None, None, Some(16));
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);
         assert_eq!(s.reason, "16");
+        assert_eq!(s.reason_title, "Q.850: 16");
 
         let row = mk_row_with_reason(None, None, None);
         let s = CdrSummary::from_row(row, FixedOffset::east_opt(0).unwrap(), 0);

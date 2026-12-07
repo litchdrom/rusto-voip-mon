@@ -299,7 +299,7 @@
       <td class="num">{{ c.dst_port_str }}</td>
       <td class="num">{% if let Some(v) = c.duration %}{{ v }}s{% endif %}</td>
       <td class="num">{% if let Some(v) = c.last_sip_response_num %}{{ v }}{% endif %}</td>
-      <td><span class="reason-text" title="{{ c.reason }}">{{ c.reason }}</span></td>
+      <td><span class="reason-text" title="{{ c.reason_title }}">{{ c.reason }}</span></td>
       <td class="num">{{ c.mos_str }}</td>
       <td class="num">{{ c.a_lost.unwrap_or(0) }} / {{ c.b_lost.unwrap_or(0) }}</td>
       <td>{{ c.id_sensor.unwrap_or(0) }}</td>

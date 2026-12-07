@@ -29,6 +29,9 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     Q.850 / SIP causes. The schema is probed at boot, so the column and the
     filters work on installs that have the reason columns and degrade
     gracefully (empty column, ignored filter) on installs that don't.
+    The cell shows the cause **and** its text side by side
+    (`16 · Normal clearing`); the hover title carries both flavours
+    (Q.850 and SIP-protocol).
   - **Multi-value reason search** on `GET /` — `?reason=busy&reason=no%20answer`
     (or one comma-joined key) matches the reason text case-insensitively
     against both the Q.850 and the SIP-protocol reason; `?reason_cause=16,17`
@@ -46,10 +49,17 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   `etherparse`) when the table is empty or schema-mismatched.
 - **Call audio** — `GET /cdr/:id/audio.wav?leg=a|b` reconstructs the
   recording from the on-disk pcap and serves it as WAV. G.711 µ-law
-  and A-law are decoded in-process (8 kHz mono 16-bit PCM); packets
-  lost in transit are gap-filled with silence so the playback speed
-  is right. The detail page renders a player per G.711 leg — legs on
-  other codecs get no player rather than a dead button.
+  and A-law are decoded in-process (8 kHz mono 16-bit PCM); the samples
+  are placed at their pcap arrival times and the gaps are filled with
+  silence, so the recording runs in real time and stays in step with
+  the media timeline. The detail page renders a player per G.711 leg —
+  legs on other codecs get no player rather than a dead button.
+- **Media timeline** on the CDR detail page — the jitter / MOS chart
+  with the **voice spectrogram** of the selected leg drawn
+  semi-transparent behind the lines (computed in the browser from the
+  leg's WAV, logarithmic frequency axis), a **play / stop button** that
+  plays every G.711 leg of the call at once, and a marker on the
+  timeline showing the playback position of the running stream.
 - **PCAP download**
   - `GET /pcap/:cdr_id` — single merged SIP + RTP pcap, streamed
     byte-for-byte from the minute's `tar.zst` (no full-archive load),
@@ -377,7 +387,8 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     (`cdr.sipcallerport` / `cdr.sipcalledport`, multi-value), plus the same
     ports shown as columns in the CDR list
   - MOS timeline + RTP stats chart on CDR detail (`GET /cdr/:id/rtp-chart.json`,
-    per-leg jitter / MOS / loss / jitter / one-way delay from the on-disk RTP pcap)
+    per-leg jitter / MOS / loss / jitter / one-way delay from the on-disk RTP pcap),
+    with the voice spectrogram behind it and a playback marker on it
   - sngrep-style call-flow diagram on CDR detail (phase boxes, proportional
     widths, worst-response-code colouring)
   - SIP message timeline sourced from the merged pcap archive when available,
@@ -390,8 +401,8 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     visible, batch download, TZ apply, reset-to-today)
   - Termination-reason column on the CDR list + detail (Q.850 / SIP reason
     text resolved through VoIPmonitor's `cdr_reason` lookup table, numeric
-    Q.850 cause) — schema probed at boot, degrades gracefully on installs
-    without `cdr_reason_string_enable`
+    Q.850 cause, both shown side by side) — schema probed at boot,
+    degrades gracefully on installs without `cdr_reason_string_enable`
   - Multi-value termination-reason search on `GET /` (`?reason=…` text
     patterns, `?reason_cause=…` numeric Q.850 causes), carried by the CSV
     export and the batch downloads

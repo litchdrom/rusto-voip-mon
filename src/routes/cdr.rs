@@ -845,11 +845,12 @@ pub async fn cdr_detail(
         })
         .collect();
 
-    // Termination reason, rendered as one primary string plus the
-    // raw flavours in parentheses — "Normal clearing (Q.850: Normal
-    // clearing · SIP: Call completed normally · cause 16)". The
-    // primary string is the Q.850 text (or the SIP text / bare cause
-    // when the Q.850 text is missing) — see `CdrSummary::reason`.
+    // Termination reason: the primary string carries the numeric cause
+    // and its text side by side ("16 · Normal clearing" — see
+    // `CdrSummary::reason`). The flavour the primary did not pick
+    // (the SIP-protocol pair when the primary is the Q.850 one, and
+    // vice versa) follows in muted parentheses so both numbers and
+    // both descriptions are on the page.
     let reason_html = {
         let mut s = if cdr.reason.is_empty() {
             "-".to_string()
@@ -862,20 +863,23 @@ pub async fn cdr_detail(
         // would only repeat the numeric cause.
         let q850_real = !q850.is_empty() && !cdr::is_placeholder_reason(q850);
         let sip_real = !sip.is_empty() && !cdr::is_placeholder_reason(sip);
-        let mut details: Vec<String> = Vec::new();
-        if q850_real && q850 != cdr.reason {
-            details.push(format!("Q.850: {}", html_escape(q850)));
-        }
-        if sip_real {
-            details.push(format!("SIP: {}", html_escape(sip)));
-        }
-        if let Some(c) = cdr.reason_q850_cause {
-            details.push(format!("cause {c}"));
-        }
-        if !details.is_empty() {
+        let (label, secondary) = if q850_real {
+            (
+                "SIP",
+                cdr::format_reason_pair(cdr.reason_sip_cause, if sip_real { sip } else { "" }),
+            )
+        } else if sip_real {
+            (
+                "Q.850",
+                cdr::format_reason_pair(cdr.reason_q850_cause, if q850_real { q850 } else { "" }),
+            )
+        } else {
+            ("", String::new())
+        };
+        if !secondary.is_empty() {
             s.push_str(&format!(
-                " <span class=\"muted small\">({})</span>",
-                details.join(" · ")
+                " <span class=\"muted small\">({label}: {})</span>",
+                html_escape(&secondary)
             ));
         }
         s
@@ -1025,7 +1029,12 @@ function toggleSipBody(btn) {{
             &cdr.rtp_a,
             &cdr.rtp_b,
         ),
-        rtp_chart_html = render_rtp_chart_panel(state.config.base_path.as_str(), id),
+        rtp_chart_html = render_rtp_chart_panel(
+            state.config.base_path.as_str(),
+            id,
+            &cdr.rtp_a,
+            &cdr.rtp_b,
+        ),
     );
     // Same no-store policy as cdr_list — see the comment there for the
     // reasoning. cdr_detail hosts the per-message `seq-msg-cell` and
@@ -1150,6 +1159,12 @@ pub async fn rtp_chart_json(
         "b_to_a": stats.b_to_a,
         "a_leg_label": caller_ip_str.unwrap_or_default(),
         "b_leg_label": called_ip_str.unwrap_or_default(),
+        // Where each leg's media starts on the shared timeline, and how
+        // long the media runs. The spectrogram and the playback marker
+        // are placed with these.
+        "a_start_secs": stats.a_start_secs,
+        "b_start_secs": stats.b_start_secs,
+        "duration_secs": stats.duration_secs,
     });
     Ok((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -2177,11 +2192,341 @@ fn render_branches(branches: &[cdr::CdrNextBranch]) -> String {
 /// not the whole script — easier to read in the source AND
 /// dodges the `{` / `}` escaping mess of inlining JS in
 /// format!().
-const RTP_CHART_JS: &str = r#"
+/// The media timeline panel: the jitter / MOS chart, the voice
+/// spectrogram drawn behind it, and the playback controls.
+///
+/// The JS body is held as a module-level const so the `format!()`
+/// call only has to interpolate the CDR id and the base path — easier
+/// to read in the source AND it dodges the `{` / `}` escaping mess of
+/// inlining JS in `format!()`.
+///
+/// Three things share one clock here:
+///
+///   * the chart's x-axis — seconds from the first RTP packet of the
+///     call (both legs are measured from that same zero);
+///   * the spectrogram — the audio of one leg, placed at the second
+///     that leg's media starts;
+///   * the playback marker — where the running stream is right now.
+///
+/// Because the per-leg WAV is rendered in real time (its samples are
+/// placed at their pcap arrival times, not concatenated), the marker's
+/// position on the timeline is the second you are actually hearing.
+const MEDIA_TIMELINE_JS: &str = r##"
 (function() {
   const cdrId = __CDR_ID__;
+  const basePath = '__BASE_PATH__';
   const canvas = document.getElementById('rtp-chart');
   const empty = document.getElementById('rtp-chart-empty');
+  const playBtn = document.getElementById('media-play-all');
+  const posLabel = document.getElementById('media-position');
+  const legInputs = Array.prototype.slice.call(
+    document.querySelectorAll('input[name="spec-leg"]'));
+
+  // ---- shared state ------------------------------------------------
+  let chart = null;
+  // The spectrogram image plus the timeline span it covers.
+  let spec = null;
+  // Playback position on the timeline, in seconds. null = not playing.
+  let playheadSec = null;
+  // Per-leg media start on the shared timeline.
+  let timeline = { aStart: 0, bStart: 0, duration: 0 };
+  let rafId = null;
+
+  function audioFor(leg) {
+    return document.querySelector('.rtp-audio audio[src*="leg=' + leg + '"]');
+  }
+  function legs() {
+    const out = [];
+    ['a', 'b'].forEach(function(leg) {
+      const el = audioFor(leg);
+      if (el) {
+        out.push({
+          leg: leg,
+          el: el,
+          start: leg === 'a' ? timeline.aStart : timeline.bStart
+        });
+      }
+    });
+    return out;
+  }
+  function fmtSec(sec) {
+    const s = Math.max(0, sec);
+    const m = Math.floor(s / 60);
+    const r = s - m * 60;
+    return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r.toFixed(1);
+  }
+  function redraw() {
+    if (!chart) return;
+    if (typeof chart.draw === 'function') chart.draw();
+    else if (typeof chart.render === 'function') chart.render();
+  }
+
+  // ---- FFT (iterative radix-2, in place) ---------------------------
+  function fft(re, im) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        const tr = re[i]; re[i] = re[j]; re[j] = tr;
+        const ti = im[i]; im[i] = im[j]; im[j] = ti;
+      }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = -2 * Math.PI / len;
+      const wr = Math.cos(ang), wi = Math.sin(ang);
+      const half = len >> 1;
+      for (let i = 0; i < n; i += len) {
+        let curR = 1, curI = 0;
+        for (let k = 0; k < half; k++) {
+          const ur = re[i + k], ui = im[i + k];
+          const vr = re[i + k + half] * curR - im[i + k + half] * curI;
+          const vi = re[i + k + half] * curI + im[i + k + half] * curR;
+          re[i + k] = ur + vr; im[i + k] = ui + vi;
+          re[i + k + half] = ur - vr; im[i + k + half] = ui - vi;
+          const nr = curR * wr - curI * wi;
+          curI = curR * wi + curI * wr;
+          curR = nr;
+        }
+      }
+    }
+  }
+
+  // ---- colour ramp -------------------------------------------------
+  function ramp(t) {
+    const stops = [
+      [0.00, [8, 12, 40]],
+      [0.25, [22, 74, 140]],
+      [0.50, [32, 160, 160]],
+      [0.75, [150, 200, 60]],
+      [1.00, [255, 235, 90]]
+    ];
+    for (let i = 0; i < stops.length - 1; i++) {
+      const a = stops[i], b = stops[i + 1];
+      if (t <= b[0]) {
+        const u = (t - a[0]) / (b[0] - a[0]);
+        return [
+          Math.round(a[1][0] + (b[1][0] - a[1][0]) * u),
+          Math.round(a[1][1] + (b[1][1] - a[1][1]) * u),
+          Math.round(a[1][2] + (b[1][2] - a[1][2]) * u)
+        ];
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+
+  // ---- spectrogram -------------------------------------------------
+  // Short-time Fourier transform of the leg's audio, drawn on a
+  // logarithmic frequency axis (row 0 = the top of the band). The
+  // result is an offscreen canvas that the chart plugin paints behind
+  // the jitter / MOS lines.
+  function buildSpectrogram(audioBuffer, outW, outH) {
+    const samples = audioBuffer.getChannelData(0);
+    const rate = audioBuffer.sampleRate;
+    const N = 512;
+    const hop = N >> 1;
+    if (!samples || samples.length < N) return null;
+
+    const win = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      win[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / (N - 1)));
+    }
+    const frames = Math.floor((samples.length - N) / hop) + 1;
+    const binHz = rate / N;
+    const fMin = 100;
+    const fMax = Math.min(4000, rate / 2);
+
+    // Row -> FFT bin range. Row 0 is the top of the picture, i.e. the
+    // highest frequency.
+    const rowLo = new Int32Array(outH);
+    const rowHi = new Int32Array(outH);
+    for (let y = 0; y < outH; y++) {
+      const fHi = fMax * Math.pow(fMin / fMax, y / outH);
+      const fLo = fMax * Math.pow(fMin / fMax, (y + 1) / outH);
+      rowLo[y] = Math.max(1, Math.floor(fLo / binHz));
+      rowHi[y] = Math.max(rowLo[y], Math.min((N / 2) - 1, Math.ceil(fHi / binHz)));
+    }
+
+    const grid = new Float32Array(frames * outH);
+    const re = new Float32Array(N);
+    const im = new Float32Array(N);
+    for (let f = 0; f < frames; f++) {
+      const off = f * hop;
+      for (let i = 0; i < N; i++) {
+        re[i] = samples[off + i] * win[i];
+        im[i] = 0;
+      }
+      fft(re, im);
+      for (let y = 0; y < outH; y++) {
+        let m = 0;
+        const lo = rowLo[y], hi = rowHi[y];
+        for (let b = lo; b <= hi; b++) {
+          const mag = re[b] * re[b] + im[b] * im[b];
+          if (mag > m) m = mag;
+        }
+        grid[f * outH + y] = m;
+      }
+    }
+
+    // Collapse the frames onto the output columns (max over the frames
+    // that fall into a column) and find the peak for normalisation.
+    const out = new Float32Array(outW * outH);
+    let peak = 0;
+    for (let x = 0; x < outW; x++) {
+      const f0 = Math.floor(x * frames / outW);
+      const f1 = Math.max(f0 + 1, Math.floor((x + 1) * frames / outW));
+      for (let y = 0; y < outH; y++) {
+        let m = 0;
+        for (let f = f0; f < f1 && f < frames; f++) {
+          const v = grid[f * outH + y];
+          if (v > m) m = v;
+        }
+        out[x * outH + y] = m;
+        if (m > peak) peak = m;
+      }
+    }
+    if (peak <= 0) return null;
+
+    const img = document.createElement('canvas');
+    img.width = outW;
+    img.height = outH;
+    const ictx = img.getContext('2d');
+    const idata = ictx.createImageData(outW, outH);
+    for (let x = 0; x < outW; x++) {
+      for (let y = 0; y < outH; y++) {
+        const v = out[x * outH + y] / peak;
+        const db = 20 * Math.log10(v + 1e-6);
+        // -70 dB .. 0 dB
+        const t = Math.max(0, Math.min(1, (db + 70) / 70));
+        const c = ramp(t);
+        const idx = (y * outW + x) * 4;
+        idata.data[idx] = c[0];
+        idata.data[idx + 1] = c[1];
+        idata.data[idx + 2] = c[2];
+        idata.data[idx + 3] = 255;
+      }
+    }
+    ictx.putImageData(idata, 0, 0);
+    return img;
+  }
+
+  async function loadSpectrogram(leg) {
+    const url = basePath + '/cdr/' + cdrId + '/audio.wav?leg=' + leg;
+    let audio = null;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      const actx = new Ctx();
+      try {
+        audio = await actx.decodeAudioData(buf);
+      } finally {
+        actx.close();
+      }
+    } catch (e) {
+      return null;
+    }
+    if (!audio) return null;
+    const img = buildSpectrogram(audio, 1000, 160);
+    if (!img) return null;
+    const start = leg === 'a' ? timeline.aStart : timeline.bStart;
+    return { canvas: img, startSec: start, endSec: start + audio.duration };
+  }
+
+  // ---- chart overlay plugin ----------------------------------------
+  // Draws the spectrogram behind the data (beforeDatasetsDraw) and the
+  // playback marker on top of it (afterDatasetsDraw).
+  const overlayPlugin = {
+    id: 'vmMediaOverlay',
+    beforeDatasetsDraw: function(c) {
+      if (!spec || !c.scales.x) return;
+      const area = c.chartArea;
+      const x0 = c.scales.x.getPixelForValue(spec.startSec);
+      const x1 = c.scales.x.getPixelForValue(spec.endSec);
+      if (!(x1 > x0)) return;
+      const ctx = c.ctx;
+      ctx.save();
+      ctx.globalAlpha = 0.40;
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(spec.canvas, x0, area.top, x1 - x0, area.bottom - area.top);
+      ctx.restore();
+    },
+    afterDatasetsDraw: function(c) {
+      if (playheadSec === null || !c.scales.x) return;
+      const area = c.chartArea;
+      const px = c.scales.x.getPixelForValue(playheadSec);
+      if (px < area.left - 2 || px > area.right + 2) return;
+      const ctx = c.ctx;
+      ctx.save();
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(px, area.top);
+      ctx.lineTo(px, area.bottom);
+      ctx.stroke();
+      ctx.restore();
+    }
+  };
+
+  // ---- playback ----------------------------------------------------
+  function activeLeg() {
+    const ls = legs();
+    for (let i = 0; i < ls.length; i++) {
+      if (!ls[i].el.paused && !ls[i].el.ended) return ls[i];
+    }
+    return null;
+  }
+
+  function tick() {
+    const act = activeLeg();
+    if (act) {
+      playheadSec = act.start + act.el.currentTime;
+      if (posLabel) {
+        posLabel.textContent = fmtSec(playheadSec) + ' · ' +
+          act.leg.toUpperCase() + ' leg';
+      }
+      redraw();
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function stopAll(resetTime) {
+    legs().forEach(function(l) {
+      l.el.pause();
+      if (resetTime) l.el.currentTime = 0;
+    });
+    playheadSec = null;
+    if (posLabel) posLabel.textContent = '—';
+    if (playBtn) {
+      playBtn.textContent = '▶ Play all streams';
+      playBtn.classList.remove('playing');
+    }
+    redraw();
+  }
+
+  function togglePlayAll() {
+    const ls = legs();
+    if (!ls.length) return;
+    if (activeLeg()) {
+      stopAll(true);
+      return;
+    }
+    ls.forEach(function(l) {
+      try { l.el.currentTime = 0; } catch (e) {}
+      const p = l.el.play();
+      if (p && p.catch) p.catch(function() {});
+    });
+    if (playBtn) {
+      playBtn.textContent = '■ Stop all streams';
+      playBtn.classList.add('playing');
+    }
+    if (rafId === null) rafId = requestAnimationFrame(tick);
+  }
+
+  // ---- chart -------------------------------------------------------
   function loadChartJs() {
     return new Promise(function(resolve, reject) {
       if (window.Chart) return resolve();
@@ -2197,16 +2542,29 @@ const RTP_CHART_JS: &str = r#"
       return { x: b.time_offset_secs, y: b[key] };
     });
   }
+
+  function selectedLeg() {
+    const checked = legInputs.filter(function(i) { return i.checked; })[0];
+    if (checked) return checked.value;
+    const ls = legs();
+    return ls.length ? ls[0].leg : 'a';
+  }
+
   loadChartJs()
-    .then(function() { return fetch('__BASE_PATH__/cdr/' + cdrId + '/rtp-chart.json'); })
+    .then(function() { return fetch(basePath + '/cdr/' + cdrId + '/rtp-chart.json'); })
     .then(function(r) { return r.ok ? r.json() : null; })
     .then(function(data) {
-      if (!data || (!data.a_to_b.length && !data.b_to_a.length)) {
+      if (!data) {
         canvas.hidden = true;
         empty.hidden = false;
+        empty.textContent = 'Chart load failed — see browser console.';
         return;
       }
-      new Chart(canvas, {
+      timeline.aStart = data.a_start_secs || 0;
+      timeline.bStart = data.b_start_secs || 0;
+      timeline.duration = data.duration_secs || 0;
+
+      chart = new Chart(canvas, {
         type: 'line',
         data: {
           datasets: [
@@ -2232,8 +2590,9 @@ const RTP_CHART_JS: &str = r#"
             {
               label: 'MOS A->B',
               data: bucketSeries(data.a_to_b, 'mos'),
-              borderColor: '#4ade80',
+              borderColor: '#a3e635',
               yAxisID: 'y1',
+              borderDash: [4, 3],
               tension: 0.2,
               pointRadius: 0,
             },
@@ -2242,7 +2601,6 @@ const RTP_CHART_JS: &str = r#"
               data: bucketSeries(data.b_to_a, 'mos'),
               borderColor: '#a3e635',
               yAxisID: 'y1',
-              borderDash: [4, 3],
               tension: 0.2,
               pointRadius: 0,
             },
@@ -2253,10 +2611,13 @@ const RTP_CHART_JS: &str = r#"
           maintainAspectRatio: false,
           animation: false,
           interaction: { mode: 'index', intersect: false },
+          // The spectrogram is painted behind the lines — the chart's
+          // own background must stay transparent for it to show.
+          backgroundColor: 'rgba(0,0,0,0)',
           scales: {
             x: {
               type: 'linear',
-              title: { display: true, text: 'time (s from call start)' },
+              title: { display: true, text: 'time (s from first RTP packet)' },
             },
             y: {
               position: 'left',
@@ -2283,21 +2644,92 @@ const RTP_CHART_JS: &str = r#"
             },
           },
         },
+        plugins: [overlayPlugin],
+      });
+
+      if (!data.a_to_b.length && !data.b_to_a.length) {
+        canvas.hidden = true;
+        empty.hidden = false;
+      }
+
+      // Spectrogram for the selected leg, painted behind the chart.
+      const leg = selectedLeg();
+      loadSpectrogram(leg).then(function(img) {
+        if (!img) return;
+        spec = img;
+        redraw();
+      });
+
+      // Playback controls.
+      if (playBtn) {
+        playBtn.addEventListener('click', togglePlayAll);
+      }
+      legs().forEach(function(l) {
+        ['play', 'pause', 'ended', 'seeked'].forEach(function(ev) {
+          l.el.addEventListener(ev, function() {
+            if (rafId === null) rafId = requestAnimationFrame(tick);
+            tick();
+          });
+        });
+        l.el.addEventListener('timeupdate', function() {
+          if (rafId === null) rafId = requestAnimationFrame(tick);
+        });
+      });
+      legInputs.forEach(function(input) {
+        input.addEventListener('change', function() {
+          loadSpectrogram(input.value).then(function(img) {
+            spec = img;
+            redraw();
+          });
+        });
       });
     })
     .catch(function(e) {
-      console.warn('rtp chart load failed', e);
+      console.warn('media timeline load failed', e);
       canvas.hidden = true;
       empty.hidden = false;
       empty.textContent = 'Chart load failed — see browser console.';
     });
 })();
-"#;
+"##;
 
-fn render_rtp_chart_panel(base_path: &str, cdr_id: u64) -> String {
-    let js = RTP_CHART_JS
+/// Render the media timeline panel — the server-rendered container with
+/// a `<canvas>`, the playback controls and a tiny inline `<script>`
+/// that fetches the chart data and draws it via Chart.js. Lazy-loads
+/// Chart.js itself from a CDN on first use so the chart's bytes don't
+/// block the rest of the page on every detail view (the call flow +
+/// RTP stats panels above render server-side and don't depend on JS).
+///
+/// The chart has two y-axes: jitter (ms) on the left, MOS (1.0..=5.0)
+/// on the right. Per-direction (A→B, B→A) rendered as two datasets so
+/// the operator can compare upstream vs downstream behaviour at a
+/// glance — the classic "is it the network or the codec?" question.
+///
+/// Behind the lines sits the voice spectrogram of the selected leg,
+/// and a marker shows where the running audio is.
+fn render_rtp_chart_panel(
+    base_path: &str,
+    cdr_id: u64,
+    rtp_a: &cdr::RtpLeg,
+    rtp_b: &cdr::RtpLeg,
+) -> String {
+    let js = MEDIA_TIMELINE_JS
         .replace("__CDR_ID__", &cdr_id.to_string())
         .replace("__BASE_PATH__", base_path);
+    // Only legs VoIPmonitor recorded as G.711 have decodable audio —
+    // everything else would be a player that always fails.
+    fn wav_leg(rtp: &cdr::RtpLeg) -> bool {
+        rtp.payload
+            .map(|pt| cdr::wav::is_wav_capable(pt as u8))
+            .unwrap_or(false)
+    }
+    let has_a = wav_leg(rtp_a);
+    let has_b = wav_leg(rtp_b);
+    let play_disabled = if has_a || has_b { "" } else { " hidden" };
+    let a_checked = if has_a { " checked" } else { "" };
+    let b_checked = if !has_a && has_b { " checked" } else { "" };
+    let a_disabled = if has_a { "" } else { " disabled" };
+    let b_disabled = if has_b { "" } else { " disabled" };
     format!(
         "<h2>Media timeline</h2>\
          <p class=\"muted small\">\
@@ -2305,12 +2737,28 @@ fn render_rtp_chart_panel(base_path: &str, cdr_id: u64) -> String {
            computed from the on-disk RTP pcap. Fetched lazily — no\
            blocking cost on initial page load.\
          </p>\
+         <div class=\"media-controls\">\
+           <button type=\"button\" id=\"media-play-all\" class=\"button media-play\"{play_disabled}>\
+             ▶ Play all streams\
+           </button>\
+           <span id=\"media-position\" class=\"muted small\">—</span>\
+           <span class=\"media-leg-pick\">\
+             <span class=\"muted small\">spectrogram:</span>\
+             <label><input type=\"radio\" name=\"spec-leg\" value=\"a\"{a_checked}{a_disabled}> A leg</label>\
+             <label><input type=\"radio\" name=\"spec-leg\" value=\"b\"{b_checked}{b_disabled}> B leg</label>\
+           </span>\
+         </div>\
          <div class=\"rtp-chart-container\">\
            <canvas id=\"rtp-chart\" height=\"240\" aria-label=\"RTP jitter / MOS timeline\"></canvas>\
            <p id=\"rtp-chart-empty\" class=\"muted small\" hidden>\
              No RTP packets found in the on-disk pcap archive.\
            </p>\
          </div>\
+         <p class=\"muted small media-hint\">\
+           Background: voice spectrogram of the selected leg (frequency on the\
+           vertical axis, logarithmic scale). The pink marker is the playback\
+           position of the running stream.\
+         </p>\
          <script>{js}</script>",
         js = js,
     )
@@ -3955,6 +4403,7 @@ mod csv_tests {
             b_lost: Some(2),
             id_sensor: Some(1),
             reason: String::new(),
+            reason_title: String::new(),
             reason_q850_text: String::new(),
             reason_sip_text: String::new(),
             reason_q850_cause: None,

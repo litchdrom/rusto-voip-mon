@@ -113,6 +113,17 @@ pub struct RtpStatsBucket {
 pub struct RtpStatsByDirection {
     pub a_to_b: Vec<RtpStatsBucket>,
     pub b_to_a: Vec<RtpStatsBucket>,
+    /// Offset (seconds) of the first A→B packet from the call's
+    /// common time zero. The media timeline, the spectrogram and the
+    /// playback marker all measure from that same zero, so this is
+    /// where the A leg's audio starts on the timeline.
+    pub a_start_secs: f64,
+    /// Offset (seconds) of the first B→A packet from the common time
+    /// zero — where the B leg's audio starts.
+    pub b_start_secs: f64,
+    /// Span (seconds) of the media: last packet minus the common time
+    /// zero.
+    pub duration_secs: f64,
 }
 
 /// Walk a pcap byte buffer (Ethernet-framed, same format the
@@ -268,12 +279,32 @@ pub fn compute_rtp_stats(
         return RtpStatsByDirection {
             a_to_b: Vec::new(),
             b_to_a: Vec::new(),
+            a_start_secs: 0.0,
+            b_start_secs: 0.0,
+            duration_secs: 0.0,
         };
     }
     let bucket_secs = bucket_secs.max(1) as f64;
 
-    // Split first so the per-direction "time zero" is the first
-    // packet of that direction, not the call's first packet.
+    // Common time zero: the first RTP packet of the whole call. Both
+    // directions are measured from it, so the two curves, the
+    // spectrogram and the playback marker all share one clock. The
+    // older per-direction zero made the B→A curve drift against the
+    // A→B one whenever the two legs started a few hundred
+    // milliseconds apart — which is the normal case, since the
+    // answerer's first packet always trails the caller's.
+    let base_secs = packets
+        .iter()
+        .map(|p| p.arrival_secs)
+        .fold(f64::INFINITY, f64::min);
+    let last_secs = packets
+        .iter()
+        .map(|p| p.arrival_secs)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let duration_secs = (last_secs - base_secs).max(0.0);
+
+    // Split first so the per-direction start offset is the first
+    // packet of that direction, measured from the common zero.
     let mut a_to_b: Vec<RtpPacket> = Vec::new();
     let mut b_to_a: Vec<RtpPacket> = Vec::new();
     for p in packets {
@@ -283,9 +314,15 @@ pub fn compute_rtp_stats(
         }
     }
 
-    let a = bucket_one_direction(a_to_b, bucket_secs);
-    let b = bucket_one_direction(b_to_a, bucket_secs);
-    RtpStatsByDirection { a_to_b: a, b_to_a: b }
+    let (a, a_start_secs) = bucket_one_direction(a_to_b, bucket_secs, base_secs);
+    let (b, b_start_secs) = bucket_one_direction(b_to_a, bucket_secs, base_secs);
+    RtpStatsByDirection {
+        a_to_b: a,
+        b_to_a: b,
+        a_start_secs,
+        b_start_secs,
+        duration_secs,
+    }
 }
 
 /// Estimate the RTP clock rate (Hz) from a sorted-by-arrival
@@ -337,15 +374,23 @@ fn estimate_clock_rate_hz(packets: &[RtpPacket]) -> f64 {
 /// Compute per-second jitter / loss / MOS for one direction's
 /// packets. Filters to the dominant SSRC, estimates the clock
 /// rate from the data, and skips reorder events before
-/// computing RFC 3550 jitter. The arrival time of the first
-/// remaining packet becomes `time_offset_secs = 0` for that
-/// direction.
+/// computing RFC 3550 jitter.
+///
+/// `base_secs` is the call's **common** time zero — the arrival time
+/// of the first RTP packet of the whole call. Every bucket is
+/// measured from it, so both directions land on one shared clock:
+/// the media timeline, the spectrogram and the playback marker all
+/// use that same axis.
+///
+/// Returns the buckets plus this direction's own start offset from
+/// the common zero (0.0 when the direction has no packets).
 fn bucket_one_direction(
     mut packets: Vec<RtpPacket>,
     bucket_secs: f64,
-) -> Vec<RtpStatsBucket> {
+    base_secs: f64,
+) -> (Vec<RtpStatsBucket>, f64) {
     if packets.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     // Sort by wall-clock arrival — pcap record headers are
     // mostly monotonic but not guaranteed across SSRCs.
@@ -371,16 +416,18 @@ fn bucket_one_direction(
         .unwrap_or(0);
     packets.retain(|p| p.ssrc == dominant_ssrc);
     if packets.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
 
     let clock_hz = estimate_clock_rate_hz(&packets);
     let t0 = packets[0].arrival_secs;
+    // Where this direction's media starts on the shared timeline.
+    let start_offset_secs = (t0 - base_secs).max(0.0);
 
     // Group packets by bucket index.
     let mut buckets: Vec<Vec<&RtpPacket>> = Vec::new();
     for p in &packets {
-        let offset = p.arrival_secs - t0;
+        let offset = p.arrival_secs - base_secs;
         let idx = (offset / bucket_secs).floor() as usize;
         while buckets.len() <= idx {
             buckets.push(Vec::new());
@@ -484,7 +531,7 @@ fn bucket_one_direction(
             packet_count: group.len() as u32,
         });
     }
-    out
+    (out, start_offset_secs)
 }
 
 #[cfg(test)]

@@ -257,6 +257,14 @@ shows the **numeric cause** in the reason column when the stored text
 is such a placeholder, and `?reason_cause=16` (exact match on
 `cdr.reason_q850_cause`) is the reliable filter on those installs.
 
+The column shows the numeric cause **and** its text side by side —
+`16 · Normal clearing`. The number alone is the only usable
+information on installs whose lookup table holds placeholders, and the
+text alone hides the code an operator has to correlate with a
+provider's report. The hover title carries both flavours
+(`Q.850: 16 · Normal clearing | SIP: Call completed`), and the CDR
+detail page repeats the other flavour in parentheses.
+
 ```bash
 # Calls that ended "busy" — any reason whose text contains "busy"
 curl -fsS -H "Authorization: Bearer $TOKEN" \
@@ -318,12 +326,49 @@ A `404` also means: the CDR doesn't exist, the pcap archive is gone
 or unreadable, the leg carries no G.711 media, or the leg's RTP
 source address is unknown.
 
-Packets lost in transit are filled with silence (the RTP sequence
-number reveals the gap), so the recording plays back at the right
-speed instead of running fast and chipmunky.
+The recording runs in **real time**: every packet is placed at its pcap
+arrival second and the gaps are filled with silence, so a pause in the
+stream stays a pause instead of being squeezed out. That keeps the
+playback in step with the media timeline — the second you hear is the
+second the playback marker points at.
 
 The CDR detail page renders one `<audio>` player per G.711 leg
 automatically; non-G.711 legs get no player at all.
+
+### `GET /cdr/:id/rtp-chart.json`
+
+Per-second RTP statistics of the call, computed from the on-disk RTP
+pcap.
+
+| Field | Meaning |
+|---|---|
+| `a_to_b` / `b_to_a` | per-bucket stats of the two directions. Every bucket carries `time_offset_secs` — seconds from the **first RTP packet of the whole call** |
+| `a_leg_label` / `b_leg_label` | the two endpoints of the call |
+| `a_start_secs` / `b_start_secs` | where each leg's media starts on that shared timeline |
+| `duration_secs` | span of the media — first packet to last packet |
+
+Both legs share one clock (the first RTP packet of the call), so the
+two curves, the spectrogram and the playback marker all line up.
+
+```bash
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "$HOST/cdr/3407244/rtp-chart.json"
+```
+
+#### Media timeline panel
+
+The CDR detail page renders that chart as the **Media timeline** panel,
+with three additions on top of the jitter / MOS lines:
+
+- the **voice spectrogram** of the selected leg, drawn semi-transparent
+  behind the lines (logarithmic frequency axis, 100 Hz .. 4 kHz). It is
+  computed in the browser from the leg's own WAV, so it costs the
+  server nothing;
+- a **play / stop button** that plays every G.711 leg of the call at
+  once, with a marker on the timeline showing the playback position of
+  the running stream;
+- an **A / B selector** for the spectrogram — only the legs with
+  decodable G.711 audio get one.
 
 ### `GET /cdr/export.csv`
 
