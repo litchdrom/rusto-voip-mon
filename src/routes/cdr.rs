@@ -2480,7 +2480,15 @@ const MEDIA_TIMELINE_JS: &str = r##"
     return null;
   }
 
+  // One animation loop at most: `rafId` is cleared at the top of
+  // `tick()` and re-armed only while something is actually playing,
+  // so the page never keeps a requestAnimationFrame alive for nothing.
+  function scheduleTick() {
+    if (rafId === null) rafId = requestAnimationFrame(tick);
+  }
+
   function tick() {
+    rafId = null;
     const act = activeLeg();
     if (act) {
       playheadSec = act.start + act.el.currentTime;
@@ -2489,8 +2497,15 @@ const MEDIA_TIMELINE_JS: &str = r##"
           act.leg.toUpperCase() + ' leg';
       }
       redraw();
+      scheduleTick();
+      return;
     }
-    rafId = requestAnimationFrame(tick);
+    // Nothing is playing any more. The stream may have ended on its
+    // own — put the button back.
+    if (playBtn && playBtn.classList.contains('playing')) {
+      playBtn.textContent = '▶ Play all streams';
+      playBtn.classList.remove('playing');
+    }
   }
 
   function stopAll(resetTime) {
@@ -2499,6 +2514,10 @@ const MEDIA_TIMELINE_JS: &str = r##"
       if (resetTime) l.el.currentTime = 0;
     });
     playheadSec = null;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     if (posLabel) posLabel.textContent = '—';
     if (playBtn) {
       playBtn.textContent = '▶ Play all streams';
@@ -2523,7 +2542,7 @@ const MEDIA_TIMELINE_JS: &str = r##"
       playBtn.textContent = '■ Stop all streams';
       playBtn.classList.add('playing');
     }
-    if (rafId === null) rafId = requestAnimationFrame(tick);
+    scheduleTick();
   }
 
   // ---- chart -------------------------------------------------------
@@ -2549,6 +2568,24 @@ const MEDIA_TIMELINE_JS: &str = r##"
     const ls = legs();
     return ls.length ? ls[0].leg : 'a';
   }
+
+  // The playback controls are wired right away, not after the chart
+  // arrives: they must work even when the chart itself fails to load
+  // (a missing pcap, a CDN hiccup). The per-leg start offsets come
+  // with the chart data and only refine where the marker sits.
+  function wirePlayback() {
+    if (playBtn) {
+      playBtn.addEventListener('click', togglePlayAll);
+    }
+    legs().forEach(function(l) {
+      ['play', 'pause', 'ended', 'seeked'].forEach(function(ev) {
+        l.el.addEventListener(ev, scheduleTick);
+      });
+      l.el.addEventListener('timeupdate', scheduleTick);
+    });
+  }
+
+  wirePlayback();
 
   loadChartJs()
     .then(function() { return fetch(basePath + '/cdr/' + cdrId + '/rtp-chart.json'); })
@@ -2660,21 +2697,7 @@ const MEDIA_TIMELINE_JS: &str = r##"
         redraw();
       });
 
-      // Playback controls.
-      if (playBtn) {
-        playBtn.addEventListener('click', togglePlayAll);
-      }
-      legs().forEach(function(l) {
-        ['play', 'pause', 'ended', 'seeked'].forEach(function(ev) {
-          l.el.addEventListener(ev, function() {
-            if (rafId === null) rafId = requestAnimationFrame(tick);
-            tick();
-          });
-        });
-        l.el.addEventListener('timeupdate', function() {
-          if (rafId === null) rafId = requestAnimationFrame(tick);
-        });
-      });
+      // The spectrogram leg picker.
       legInputs.forEach(function(input) {
         input.addEventListener('change', function() {
           loadSpectrogram(input.value).then(function(img) {
@@ -2725,7 +2748,9 @@ fn render_rtp_chart_panel(
     }
     let has_a = wav_leg(rtp_a);
     let has_b = wav_leg(rtp_b);
-    let play_disabled = if has_a || has_b { "" } else { " hidden" };
+    // No playable leg at all -> hide the button instead of showing a
+    // control that could only ever fail.
+    let play_hidden = if has_a || has_b { "" } else { " hidden" };
     let a_checked = if has_a { " checked" } else { "" };
     let b_checked = if !has_a && has_b { " checked" } else { "" };
     let a_disabled = if has_a { "" } else { " disabled" };
@@ -2738,7 +2763,7 @@ fn render_rtp_chart_panel(
            blocking cost on initial page load.\
          </p>\
          <div class=\"media-controls\">\
-           <button type=\"button\" id=\"media-play-all\" class=\"button media-play\"{play_disabled}>\
+           <button type=\"button\" id=\"media-play-all\" class=\"button media-play\"{play_hidden}>\
              ▶ Play all streams\
            </button>\
            <span id=\"media-position\" class=\"muted small\">—</span>\
