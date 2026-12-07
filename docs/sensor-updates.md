@@ -45,11 +45,14 @@ Upstream's own documentation is explicit:
 > ⚠️ Warning: The GUI "Disabled" checkbox does NOT stop data collection.
 > The sniffer continues running regardless of GUI status.
 
-The app's form label currently reads *"disabled (soft-hide from active
-sensor lists)"*, which is honest about the app's own list but does not
-say that the probe keeps recording. An operator who ticks the box
-expecting the sensor to go quiet gets the opposite. This is worth a
-wording change (and probably a hint in the list view).
+The app's form label used to read *"disabled (soft-hide from active
+sensor lists)"* — honest about the app's own list, but it did not say
+that the probe keeps recording. An operator who ticks the box expecting
+the sensor to go quiet gets the opposite.
+
+**Now fixed:** the checkbox, the list badge and a note under the list
+all say that the flag only hides the sensor and does not stop the probe
+capturing.
 
 ### 2b. A DB change needs a probe restart
 
@@ -112,23 +115,25 @@ That is the clean way to add a "is this sensor up?" column or a
 
 Two real defects found while looking at this:
 
-### 4a. Lost update in `sensors::update()`
+### 4a. Lost update in `sensors::update()` — **fixed**
 
 ```rust
 "UPDATE sensors SET name = ?, host = ?, port = ?, disable = ?, local_spool = ?
  WHERE id_sensor = ?"
 ```
 
-All five columns are written from the form. Editing only the *name*
-rewrites `host`, `port`, `disable` and `local_spool` with whatever the
+All five columns were written from the form. Editing only the *name*
+rewrote `host`, `port`, `disable` and `local_spool` with whatever the
 form last loaded — so a change made in the VoIPmonitor GUI between the
-page load and the save is silently clobbered.
+page load and the save was silently clobbered.
 
-Fix options:
-* write only the fields the form actually changed (needs the form to
-  post a "dirty" flag per field, or a hidden copy of the loaded values);
-* or optimistic concurrency: send the loaded values along and refuse the
-  save if the row changed underneath (`WHERE … AND name = ? AND host = ?`).
+**Now:** the edit form carries the values it was rendered with as
+hidden fields (`orig_*`), the server diffs the submission against them
+(`sensors::changed_fields`), and the UPDATE is assembled from the
+changed columns only. A field nobody touched is not written at all, so
+a concurrent GUI change survives. A request without a baseline falls
+back to diffing against the current row, and a save that changes
+nothing sends no statement at all.
 
 ### 4b. `cdr.id_sensor` has no foreign key
 
@@ -167,15 +172,15 @@ so nothing changes for the live installation.
 
 | # | Change | Verdict |
 |---|---|---|
-| 1 | Reword the `disable` checkbox to say it does **not** stop capture | **Do it** — cheap, prevents a wrong assumption |
-| 2 | Make `sensors::update()` write only changed fields | **Do it** — fixes a real data-loss path |
-| 3 | Add Manager-API-based live sensor status (port 5029, manager key) | **Worth it** — the only way to get real liveness; needs no DB writes |
-| 4 | Add a "pending restart" hint after a sensor edit | Nice to have — makes the DB-vs-runtime split visible |
+| 1 | Reword the `disable` checkbox to say it does **not** stop capture | **Done** — the checkbox, the list badge and the list page now say so |
+| 2 | Make `sensors::update()` write only changed fields | **Done** — see 4a |
+| 3 | Add Manager-API-based live sensor status (port 5029, manager key) | **Open** — the only way to get real liveness; needs no DB writes |
+| 4 | Add a "pending restart" hint after a sensor edit | **Open** — nice to have; makes the DB-vs-runtime split visible |
 | 5 | Allow renaming `id_sensor` | **No** — it would orphan historical CDRs |
 | 6 | Write to `sensor_stats` | **No** — overwritten within seconds |
 
-Items 1 and 2 are small and safe. Item 3 is a new feature (TCP client,
-manager-key handling, per-sensor polling) and should be its own change.
+Items 1 and 2 are done. Item 3 is a new feature (TCP client, manager-key
+handling, per-sensor polling) and should be its own change.
 
 ## Sources
 

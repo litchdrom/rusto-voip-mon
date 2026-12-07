@@ -15,6 +15,19 @@
 {% endif %}
 
 <form method="post" action="{{ mode.action_path(id_sensor) }}" class="form-grid">
+  {% if mode == FormMode::New %}
+  {% else %}
+    {# Baseline: the values this form was rendered with. They come back
+       with the submission so the save can tell which fields the
+       operator actually changed — a field nobody touched is left
+       alone instead of being rewritten with the value the browser
+       happened to load. #}
+    <input type="hidden" name="orig_name" value="{{ baseline.name }}">
+    <input type="hidden" name="orig_host" value="{{ baseline.host }}">
+    <input type="hidden" name="orig_port" value="{{ baseline.port }}">
+    <input type="hidden" name="orig_local_spool" value="{{ baseline.local_spool }}">
+    {% if baseline.disable %}<input type="hidden" name="orig_disable" value="1">{% endif %}
+  {% endif %}
   <fieldset>
     <legend>Identity</legend>
 
@@ -64,7 +77,7 @@
 
     <label class="checkbox-row">
       <input type="checkbox" name="disable" value="1" {% if disable %}checked{% endif %}>
-      <span>disabled <em class="muted">(soft-hide from active sensor lists)</em></span>
+      <span>disabled <em class="muted">(hides the sensor from the active lists in this app — it does NOT stop the probe from capturing; VoIPmonitor's own GUI flag behaves the same way)</em></span>
     </label>
   </fieldset>
 

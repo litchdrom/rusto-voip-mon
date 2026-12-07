@@ -13,6 +13,15 @@
 //! functions live here too so the route layer is just a thin HTTP
 //! adapter.
 //!
+//! ## Saves only touch what changed
+//!
+//! The VoIPmonitor GUI can edit the same `sensors` rows, so a save
+//! from this app must not roll back a change made there. The edit
+//! form therefore carries the values it was rendered with
+//! ([`SensorBaseline`]), and [`changed_fields`] diffs the submission
+//! against them: only the columns the operator actually edited are
+//! written. Everything else is left exactly as it is in the DB.
+//!
 //! ## ID model — careful
 //!
 //! The sensors table has **two** id-like columns:
@@ -75,6 +84,38 @@ pub struct SensorEdit {
     pub port_text: Option<String>,
     pub disable: bool,
     pub local_spool: Option<String>,
+}
+
+/// The values a form was rendered with — the baseline a save is
+/// diffed against.
+///
+/// Without it, saving the form rewrites every column from whatever
+/// the browser last loaded, so a change made in VoIPmonitor's GUI
+/// between the page load and the save is silently clobbered. The
+/// baseline travels with the form as hidden fields, and a save only
+/// writes the columns the operator actually changed.
+#[derive(Debug, Clone, Default)]
+pub struct SensorBaseline {
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub disable: bool,
+    pub local_spool: String,
+}
+
+impl SensorBaseline {
+    /// The baseline for a row as it is stored right now. Used as the
+    /// fallback when a request arrives without one (a crafted POST, or
+    /// a form page cached from before this feature existed).
+    pub fn from_sensor(s: &Sensor) -> Self {
+        SensorBaseline {
+            name: s.name.clone().unwrap_or_default(),
+            host: s.host.clone().unwrap_or_default(),
+            port: s.port.map(|p| p.to_string()).unwrap_or_default(),
+            disable: s.disable,
+            local_spool: s.local_spool.clone().unwrap_or_default(),
+        }
+    }
 }
 
 /// What can go wrong when parsing the edit form. Kept as a flat enum
@@ -230,28 +271,138 @@ pub async fn create(pool: &MySqlPool, id_sensor: u32, edit: &ParsedSensorEdit) -
     Ok(())
 }
 
-/// Update the editable subset of a sensor. Returns the number of
-/// affected rows — caller should treat 0 as "id_sensor not found"
-/// and surface a 404.
+/// Which editable columns a save actually touches.
+///
+/// The set is computed by diffing the submitted values against the
+/// baseline the form was rendered with — see [`changed_fields`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangedFields {
+    pub name: bool,
+    pub host: bool,
+    pub port: bool,
+    pub disable: bool,
+    pub local_spool: bool,
+}
+
+impl ChangedFields {
+    /// True when the operator changed nothing — the save is a no-op
+    /// and no statement should be sent at all.
+    pub fn is_empty(&self) -> bool {
+        !(self.name || self.host || self.port || self.disable || self.local_spool)
+    }
+
+    /// The column names this set covers, in the order [`update`]
+    /// writes them. Fixed strings — never user input.
+    fn columns(&self) -> Vec<&'static str> {
+        let mut cols = Vec::with_capacity(5);
+        if self.name {
+            cols.push("name");
+        }
+        if self.host {
+            cols.push("host");
+        }
+        if self.port {
+            cols.push("port");
+        }
+        if self.disable {
+            cols.push("disable");
+        }
+        if self.local_spool {
+            cols.push("local_spool");
+        }
+        cols
+    }
+}
+
+/// Diff a parsed edit against the baseline the form was rendered with.
+///
+/// Only the columns the operator actually touched come back as
+/// changed. Everything else is left alone, so a concurrent change in
+/// VoIPmonitor's GUI survives the save.
+///
+/// Text fields are compared after the same normalisation
+/// [`parse_edit_form`] applies to the submitted value (trimmed, empty
+/// means "not set"), so whitespace-only differences don't count as a
+/// change.
+pub fn changed_fields(edit: &ParsedSensorEdit, baseline: &SensorBaseline) -> ChangedFields {
+    // `None` = the baseline port is not a number we could read, so we
+    // cannot tell whether it changed — treat it as changed and let
+    // the operator's value win.
+    let base_port: Option<Option<u16>> = if baseline.port.trim().is_empty() {
+        Some(None)
+    } else {
+        baseline.port.trim().parse::<u16>().ok().map(Some)
+    };
+
+    ChangedFields {
+        name: norm_opt(baseline.name.as_str()) != norm_opt(edit.name.as_deref().unwrap_or("")),
+        host: norm_opt(baseline.host.as_str()) != norm_opt(edit.host.as_deref().unwrap_or("")),
+        port: match base_port {
+            Some(Some(bp)) => edit.port != Some(bp),
+            Some(None) => edit.port.is_some(),
+            None => true,
+        },
+        disable: baseline.disable != edit.disable,
+        local_spool: norm_opt(baseline.local_spool.as_str())
+            != norm_opt(edit.local_spool.as_deref().unwrap_or("")),
+    }
+}
+
+/// Trimmed text, empty means "not set" — the same normalisation
+/// [`parse_edit_form`] applies before the value reaches the DB.
+fn norm_opt(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// Update the editable subset of a sensor.
+///
+/// Only the columns flagged in `changed` are written — see
+/// [`changed_fields`] for why that matters. Returns the number of
+/// affected rows — caller should treat 0 as "id_sensor not found" and
+/// surface a 404.
 pub async fn update(
     pool: &MySqlPool,
     id_sensor: u32,
     edit: &ParsedSensorEdit,
+    changed: &ChangedFields,
 ) -> AppResult<u64> {
-    let res = sqlx::query(
-        "UPDATE sensors SET \
-            name = ?, host = ?, port = ?, disable = ?, local_spool = ? \
-         WHERE id_sensor = ?",
-    )
-    .bind(&edit.name)
-    .bind(&edit.host)
-    .bind(edit.port.map(|p| p as i32))
-    .bind(if edit.disable { 1_i8 } else { 0_i8 })
-    .bind(&edit.local_spool)
-    .bind(id_sensor)
-    .execute(pool)
-    .await?;
+    let columns = changed.columns();
+    if columns.is_empty() {
+        return Ok(0);
+    }
+    let sql = update_sql(&columns);
+
+    let mut q = sqlx::query(&sql);
+    for col in &columns {
+        q = match *col {
+            "name" => q.bind(&edit.name),
+            "host" => q.bind(&edit.host),
+            "port" => q.bind(edit.port.map(|p| p as i32)),
+            "disable" => q.bind(if edit.disable { 1_i8 } else { 0_i8 }),
+            "local_spool" => q.bind(&edit.local_spool),
+            _ => q,
+        };
+    }
+    let res = q.bind(id_sensor).execute(pool).await?;
     Ok(res.rows_affected())
+}
+
+/// The UPDATE statement for a set of changed columns.
+///
+/// The column names come from the fixed set in
+/// [`ChangedFields::columns`], never from user input, so the assembled
+/// statement cannot be injected into.
+fn update_sql(columns: &[&'static str]) -> String {
+    let assignments: Vec<String> = columns.iter().map(|c| format!("{c} = ?")).collect();
+    format!(
+        "UPDATE sensors SET {} WHERE id_sensor = ?",
+        assignments.join(", ")
+    )
 }
 
 /// Hard-delete a sensor row. CDR rows reference `id_sensor` but
@@ -496,5 +647,138 @@ mod tests {
         assert!(EditError::BadIdSensor.message().contains("id_sensor"));
         assert!(EditError::BadPort("not a number".into()).message().contains("not a number"));
         assert!(EditError::BadHost("control char".into()).message().contains("control char"));
+    }
+
+    fn edit_with_spool(
+        name: Option<&str>,
+        host: Option<&str>,
+        port: Option<&str>,
+        disable: bool,
+        spool: Option<&str>,
+    ) -> SensorEdit {
+        SensorEdit {
+            name: name.map(String::from),
+            host: host.map(String::from),
+            port_text: port.map(String::from),
+            disable,
+            local_spool: spool.map(String::from),
+        }
+    }
+
+    fn baseline(name: &str, host: &str, port: &str, disable: bool, spool: &str) -> SensorBaseline {
+        SensorBaseline {
+            name: name.to_string(),
+            host: host.to_string(),
+            port: port.to_string(),
+            disable,
+            local_spool: spool.to_string(),
+        }
+    }
+
+    #[test]
+    fn changed_fields_flags_only_what_the_operator_touched() {
+        let base = baseline("Webitel-PROD", "10.0.0.1", "5029", false, "/var/spool");
+        // The operator only renamed the sensor.
+        let submitted = edit_with_spool(Some("Webitel-STAGING"), Some("10.0.0.1"), Some("5029"), false, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        let changed = changed_fields(&parsed, &base);
+        assert!(changed.name);
+        assert!(!changed.host);
+        assert!(!changed.port);
+        assert!(!changed.disable);
+        assert!(!changed.local_spool);
+        assert!(!changed.is_empty());
+    }
+
+    #[test]
+    fn changed_fields_is_empty_when_nothing_changed() {
+        let base = baseline("Webitel-PROD", "10.0.0.1", "5029", false, "/var/spool");
+        let submitted = edit_with_spool(Some("Webitel-PROD"), Some("10.0.0.1"), Some("5029"), false, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        let changed = changed_fields(&parsed, &base);
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn changed_fields_ignores_whitespace_only_differences() {
+        let base = baseline("Webitel-PROD", "10.0.0.1", "5029", false, "/var/spool");
+        // Same values, padded with spaces — the operator did not touch
+        // them, so a concurrent GUI change must survive the save.
+        let submitted = edit_with_spool(Some("  Webitel-PROD  "), Some(" 10.0.0.1 "), Some(" 5029 "), false, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        assert!(changed_fields(&parsed, &base).is_empty());
+    }
+
+    #[test]
+    fn changed_fields_detects_the_disable_toggle() {
+        let base = baseline("Webitel-PROD", "10.0.0.1", "5029", false, "/var/spool");
+        let submitted = edit_with_spool(Some("Webitel-PROD"), Some("10.0.0.1"), Some("5029"), true, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        let changed = changed_fields(&parsed, &base);
+        assert!(changed.disable);
+        assert!(!changed.name);
+        assert!(!changed.host);
+        assert!(!changed.port);
+        assert!(!changed.local_spool);
+
+        // ... and the other way round: un-ticking the box is a change
+        // too, even though the form then submits no `disable` field.
+        let base = baseline("Webitel-PROD", "10.0.0.1", "5029", true, "/var/spool");
+        let submitted = edit_with_spool(Some("Webitel-PROD"), Some("10.0.0.1"), Some("5029"), false, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        assert!(changed_fields(&parsed, &base).disable);
+    }
+
+    #[test]
+    fn changed_fields_handles_a_cleared_field() {
+        let base = baseline("Webitel-PROD", "10.0.0.1", "5029", false, "/var/spool");
+        // The operator cleared the host and the port.
+        let submitted = edit_with_spool(Some("Webitel-PROD"), Some(""), Some(""), false, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        let changed = changed_fields(&parsed, &base);
+        assert!(changed.host);
+        assert!(changed.port);
+        assert!(!changed.name);
+    }
+
+    #[test]
+    fn changed_fields_writes_an_unreadable_baseline_port() {
+        // A baseline port we cannot read means we cannot tell whether
+        // it changed — the operator's value must win.
+        let base = baseline("Webitel-PROD", "10.0.0.1", "not-a-port", false, "/var/spool");
+        let submitted = edit_with_spool(Some("Webitel-PROD"), Some("10.0.0.1"), Some("5029"), false, Some("/var/spool"));
+        let parsed = parse_edit_form(&submitted).expect("valid");
+        assert!(changed_fields(&parsed, &base).port);
+    }
+
+    #[test]
+    fn changed_fields_columns_follow_the_flags() {
+        let changed = ChangedFields {
+            name: true,
+            host: false,
+            port: true,
+            disable: false,
+            local_spool: true,
+        };
+        assert_eq!(changed.columns(), vec!["name", "port", "local_spool"]);
+        assert!(!changed.is_empty());
+        assert!(ChangedFields::default().is_empty());
+    }
+
+    #[test]
+    fn update_sql_lists_only_the_changed_columns() {
+        let changed = ChangedFields {
+            name: true,
+            host: false,
+            port: true,
+            disable: false,
+            local_spool: true,
+        };
+        assert_eq!(
+            update_sql(&changed.columns()),
+            "UPDATE sensors SET name = ?, port = ?, local_spool = ? WHERE id_sensor = ?"
+        );
+        // A save that changed nothing must not produce a statement.
+        assert!(ChangedFields::default().columns().is_empty());
     }
 }

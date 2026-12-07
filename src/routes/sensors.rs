@@ -28,7 +28,7 @@ use sqlx::Row;
 use crate::{
     auth::session::SessionUser,
     error::{AppError, AppResult},
-    sensors::{self, Sensor, SensorEdit},
+    sensors::{self, Sensor, SensorBaseline, SensorEdit},
     state::AppState,
 };
 
@@ -81,6 +81,10 @@ pub struct SensorFormTemplate {
     /// Full row's `extras` map — only populated on edit, empty on
     /// new. Rendered as the "Advanced" key/value table.
     pub extras: Vec<(String, String)>,
+    /// The values the form was rendered with. Sent back as hidden
+    /// fields so a save can tell which fields the operator actually
+    /// changed and leave the rest alone.
+    pub baseline: SensorBaseline,
     pub error: Option<String>,
     /// id_sensor values seen in cdr but missing from sensors. Sourced
     /// from a sidecar query at render time.
@@ -131,6 +135,20 @@ pub struct SensorFormBody {
     pub disable: Option<String>,
     #[serde(default)]
     pub local_spool: String,
+    /// Baseline values — the state the form was rendered with. The
+    /// edit form sends them back as hidden fields so a save only
+    /// writes the columns the operator actually changed. Absent on the
+    /// create form (there is nothing to clobber there).
+    #[serde(default)]
+    pub orig_name: Option<String>,
+    #[serde(default)]
+    pub orig_host: Option<String>,
+    #[serde(default)]
+    pub orig_port: Option<String>,
+    #[serde(default)]
+    pub orig_disable: Option<String>,
+    #[serde(default)]
+    pub orig_local_spool: Option<String>,
 }
 
 impl SensorFormBody {
@@ -142,6 +160,23 @@ impl SensorFormBody {
             disable: self.disable.is_some(),
             local_spool: Some(self.local_spool.clone()),
         }
+    }
+
+    /// The baseline the form was rendered with, if the request carried
+    /// one. `None` means it didn't (a crafted POST, or a form page
+    /// cached from before this feature existed) — the caller then
+    /// falls back to the row as it is in the DB right now.
+    fn baseline(&self) -> Option<SensorBaseline> {
+        Some(SensorBaseline {
+            name: self.orig_name.clone()?,
+            host: self.orig_host.clone()?,
+            port: self.orig_port.clone()?,
+            // The checkbox only posts when it is ticked, so an absent
+            // field means "was not ticked" — same as the editable
+            // field itself.
+            disable: self.orig_disable.is_some(),
+            local_spool: self.orig_local_spool.clone()?,
+        })
     }
 }
 
@@ -198,6 +233,7 @@ pub async fn new_form(
         disable: false,
         local_spool: String::new(),
         extras: Vec::new(),
+        baseline: SensorBaseline::default(),
         error: None,
         missing_id_sensors: missing,
     };
@@ -280,6 +316,9 @@ pub async fn edit_form(
         port: sensor.port.map(|p| p.to_string()).unwrap_or_default(),
         disable: sensor.disable,
         local_spool: sensor.local_spool.clone().unwrap_or_default(),
+        // The values the form is rendered with. They travel back as
+        // hidden fields so a save can tell what actually changed.
+        baseline: SensorBaseline::from_sensor(&sensor),
         extras: sensor.extras.into_iter().collect(),
         error: None,
         missing_id_sensors: missing,
@@ -310,13 +349,39 @@ pub async fn update(
             .await?);
         }
     };
-    let affected = sensors::update(&state.pool, id_sensor, &parsed).await?;
+
+    // Work out which fields the operator actually changed, so a save
+    // cannot overwrite a change made in VoIPmonitor's GUI after the
+    // form was loaded.
+    let baseline = match body.baseline() {
+        Some(b) => b,
+        None => {
+            // No baseline in the request — fall back to the row as it
+            // is right now.
+            tracing::warn!(
+                id_sensor,
+                "sensor edit submitted without a baseline; diffing against the current row"
+            );
+            let current = sensors::get_by_id_sensor(&state.pool, id_sensor)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            SensorBaseline::from_sensor(&current)
+        }
+    };
+    let changed = sensors::changed_fields(&parsed, &baseline);
+    if changed.is_empty() {
+        tracing::info!(actor = %user.username, id_sensor, "sensor save had no changes");
+        return Ok(Redirect::to(&state.config.base_path.join("/admin/sensors")).into_response());
+    }
+
+    let affected = sensors::update(&state.pool, id_sensor, &parsed, &changed).await?;
     if affected == 0 {
         return Err(AppError::NotFound);
     }
     tracing::info!(
         actor = %user.username,
         id_sensor,
+        changed = ?changed,
         "updated sensor"
     );
     Ok(Redirect::to(&state.config.base_path.join("/admin/sensors")).into_response())
@@ -449,14 +514,21 @@ async fn render_form_with_error(
     error: String,
 ) -> AppResult<Response> {
     let missing = missing_id_sensors(&state.pool).await?;
-    let extras = if mode == FormMode::Edit {
-        sensors::get_by_id_sensor(&state.pool, id_sensor)
-            .await?
-            .map(|s| s.extras.into_iter().collect())
-            .unwrap_or_default()
+    let (extras, db_baseline) = if mode == FormMode::Edit {
+        let row = sensors::get_by_id_sensor(&state.pool, id_sensor).await?;
+        (
+            row.as_ref()
+                .map(|s| s.extras.clone().into_iter().collect())
+                .unwrap_or_default(),
+            row.as_ref().map(SensorBaseline::from_sensor),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
+    // Keep the baseline the operator's form was rendered with, so the
+    // next submit still diffs against the right thing. If the request
+    // didn't carry one, fall back to the row in the DB.
+    let baseline = body.baseline().or(db_baseline).unwrap_or_default();
     let tmpl = SensorFormTemplate {
         base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
@@ -468,6 +540,7 @@ async fn render_form_with_error(
         disable: body.disable.is_some(),
         local_spool: body.local_spool.clone(),
         extras,
+        baseline,
         error: Some(error),
         missing_id_sensors: missing,
     };
@@ -481,4 +554,76 @@ async fn render_form_with_error(
 fn _assert_form_mode_paths_compile() {
     let _ = FormMode::New.action_path(&0);
     let _ = FormMode::Edit.action_path(&7);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn baseline() -> SensorBaseline {
+        SensorBaseline {
+            name: "Webitel-PROD".into(),
+            host: "10.0.0.1".into(),
+            port: "5029".into(),
+            disable: false,
+            local_spool: "/var/spool".into(),
+        }
+    }
+
+    fn form(mode: FormMode, baseline: SensorBaseline) -> SensorFormTemplate {
+        SensorFormTemplate {
+            base_path: String::new(),
+            user: None,
+            mode,
+            id_sensor: 7,
+            name: "Webitel-PROD".into(),
+            host: "10.0.0.1".into(),
+            port: "5029".into(),
+            disable: false,
+            local_spool: "/var/spool".into(),
+            extras: Vec::new(),
+            baseline,
+            error: None,
+            missing_id_sensors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn edit_form_carries_the_baseline_as_hidden_fields() {
+        let html = form(FormMode::Edit, baseline())
+            .render()
+            .expect("template renders");
+        assert!(html.contains(r#"name="orig_name" value="Webitel-PROD""#));
+        assert!(html.contains(r#"name="orig_host" value="10.0.0.1""#));
+        assert!(html.contains(r#"name="orig_port" value="5029""#));
+        assert!(html.contains(r#"name="orig_local_spool" value="/var/spool""#));
+        // The checkbox only posts when it is ticked, so an unticked
+        // baseline has no hidden field to carry.
+        assert!(!html.contains("orig_disable"));
+    }
+
+    #[test]
+    fn a_ticked_baseline_carries_the_disable_flag() {
+        let mut b = baseline();
+        b.disable = true;
+        let html = form(FormMode::Edit, b).render().expect("template renders");
+        assert!(html.contains(r#"name="orig_disable" value="1""#));
+    }
+
+    #[test]
+    fn the_new_form_carries_no_baseline() {
+        let html = form(FormMode::New, SensorBaseline::default())
+            .render()
+            .expect("template renders");
+        assert!(!html.contains("orig_name"));
+        assert!(!html.contains("orig_host"));
+    }
+
+    #[test]
+    fn the_disabled_flag_says_it_does_not_stop_capture() {
+        let html = form(FormMode::Edit, baseline())
+            .render()
+            .expect("template renders");
+        assert!(html.contains("does NOT stop the probe from capturing"));
+    }
 }

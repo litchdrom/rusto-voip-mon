@@ -55,7 +55,7 @@
       <td class="num">{{ row.cdr_count }}</td>
       <td>
         {% if row.sensor.disable %}
-          <span class="badge badge-disabled">disabled</span>
+          <span class="badge badge-disabled" title="Disabled only hides the sensor from the active lists — the probe keeps capturing. Same caveat as VoIPmonitor's own GUI flag.">disabled</span>
         {% else %}
           <span class="badge badge-active">active</span>
         {% endif %}
@@ -80,6 +80,14 @@
   Sensor rows are auto-created (with no name) on every visit when CDR
   traffic mentions an <code>id_sensor</code> we haven't seen before, so
   freshly-installed probes show up here without manual registration.
+</p>
+
+<p class="muted small">
+  The <em>status</em> column is the <code>disable</code> flag and nothing
+  else — it says nothing about whether a probe is actually up. A sensor
+  marked <em>disabled</em> here keeps capturing; the flag only hides it
+  from the active lists (VoIPmonitor's own GUI flag behaves the same
+  way).
 </p>
 
 {% endblock %}
