@@ -151,10 +151,23 @@ pub fn write_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 /// out. That is what keeps the playback marker on the media timeline
 /// pointing at the second you are actually hearing.
 ///
+/// `base_secs` is the **call's** time zero — the arrival time of the
+/// first RTP packet of the whole call, whichever leg it belongs to.
+/// Every leg is rendered against that same zero, so the two legs
+/// share one time origin: playing them together reproduces the call
+/// instead of two unrelated recordings that happen to sit next to
+/// each other. A leg that starts late therefore begins with the
+/// silence that really preceded it, and the second you hear in leg A
+/// is the same second as the second you hear in leg B.
+///
 /// Returns `None` when the payload type is not G.711, or when there
 /// is no media at all — the caller then omits the player rather than
 /// shipping an empty file.
-pub fn encode_wav_from_rtp(packets: &[RtpPacket], payload_type: u8) -> Option<Vec<u8>> {
+pub fn encode_wav_from_rtp(
+    packets: &[RtpPacket],
+    payload_type: u8,
+    base_secs: f64,
+) -> Option<Vec<u8>> {
     if !is_wav_capable(payload_type) {
         return None;
     }
@@ -182,14 +195,14 @@ pub fn encode_wav_from_rtp(packets: &[RtpPacket], payload_type: u8) -> Option<Ve
     // of the call it came from. Placing every packet at its arrival
     // time puts the recording and the media timeline on one clock.
     let rate = G711_SAMPLE_RATE as f64;
-    let base_secs = media
-        .iter()
-        .map(|p| p.arrival_secs)
-        .fold(f64::INFINITY, f64::min);
-    // A single packet's gap is capped so a corrupt timestamp cannot
-    // blow the file up into megabytes of silence.
+    // The leading gap (the leg starts later than the call) is real
+    // silence and is kept — that is what puts the two legs on one
+    // clock. It is capped so a corrupt timestamp cannot blow the file
+    // up into megabytes of silence.
+    const MAX_LEAD_SECS: f64 = 600.0;
+    // A mid-stream gap is capped for the same reason.
     const MAX_GAP_SECS: f64 = 10.0;
-    let mut cursor_secs = 0.0f64;
+    let mut cursor_secs: Option<f64> = None;
     let mut positions: Vec<usize> = Vec::with_capacity(media.len());
     let mut total_samples = 0usize;
     for p in &media {
@@ -197,10 +210,14 @@ pub fn encode_wav_from_rtp(packets: &[RtpPacket], payload_type: u8) -> Option<Ve
         // Never move the cursor backwards — a reordered packet is
         // placed at the position it would have had, not before the
         // audio that followed it.
-        cursor_secs = cursor_secs.max(offset.min(cursor_secs + MAX_GAP_SECS));
-        let idx = (cursor_secs * rate).round() as usize;
+        let cursor = match cursor_secs {
+            None => offset.min(MAX_LEAD_SECS),
+            Some(c) => offset.max(c).min(c + MAX_GAP_SECS),
+        };
+        let idx = (cursor * rate).round() as usize;
         positions.push(idx);
         total_samples = total_samples.max(idx + p.payload.len());
+        cursor_secs = Some(cursor);
     }
 
     let mut samples: Vec<i16> = vec![0i16; total_samples];
@@ -342,22 +359,22 @@ mod tests {
     #[test]
     fn encode_rejects_non_g711_payload_types() {
         let packets = vec![pkt(8, vec![0xD5; 10])];
-        assert!(encode_wav_from_rtp(&packets, 8).is_some());
+        assert!(encode_wav_from_rtp(&packets, 8, 0.0).is_some());
         // Opus / G.729 / dynamic PTs are not decodable here.
-        assert!(encode_wav_from_rtp(&packets, 111).is_none());
-        assert!(encode_wav_from_rtp(&packets, 96).is_none());
-        assert!(encode_wav_from_rtp(&packets, 18).is_none());
+        assert!(encode_wav_from_rtp(&packets, 111, 0.0).is_none());
+        assert!(encode_wav_from_rtp(&packets, 96, 0.0).is_none());
+        assert!(encode_wav_from_rtp(&packets, 18, 0.0).is_none());
     }
 
     #[test]
     fn encode_returns_none_when_there_is_no_media() {
         // Only a PT 8 packet in the stream, but we asked for PT 0.
         let packets = vec![pkt(8, vec![0xD5; 8])];
-        assert!(encode_wav_from_rtp(&packets, 0).is_none());
+        assert!(encode_wav_from_rtp(&packets, 0, 0.0).is_none());
         // Right type but empty payloads.
-        assert!(encode_wav_from_rtp(&[pkt(0, vec![])], 0).is_none());
+        assert!(encode_wav_from_rtp(&[pkt(0, vec![])], 0, 0.0).is_none());
         // No packets at all.
-        assert!(encode_wav_from_rtp(&[], 0).is_none());
+        assert!(encode_wav_from_rtp(&[], 0, 0.0).is_none());
     }
 
     #[test]
@@ -368,7 +385,7 @@ mod tests {
             pkt(13, vec![0x00; 4]),
             pkt(0, vec![0xFF, 0x00]),
         ];
-        let wav = encode_wav_from_rtp(&packets, 0).expect("must produce a wav");
+        let wav = encode_wav_from_rtp(&packets, 0, 0.0).expect("must produce a wav");
         // 44-byte header + 2 samples * 2 bytes = 48
         assert_eq!(wav.len(), 48);
         // The two PCMU samples decode to silence then the negative extreme.
@@ -388,7 +405,7 @@ mod tests {
         // media timeline.
         let a = pkt_at(0, 1, 0.0, vec![0xFF; 160]);
         let b = pkt_at(0, 4, 0.06, vec![0xFF; 160]);
-        let wav = encode_wav_from_rtp(&[a, b], 0).expect("must produce a wav");
+        let wav = encode_wav_from_rtp(&[a, b], 0, 0.0).expect("must produce a wav");
         // 44-byte header + (160 + 320 + 160) samples * 2 bytes
         assert_eq!(wav.len(), 44 + 640 * 2);
     }
@@ -402,16 +419,59 @@ mod tests {
         // holds exactly their two payloads.
         let a = pkt_at(0, 60000, 0.0, vec![0xFF; 160]);
         let b = pkt_at(0, 10, 0.02, vec![0xFF; 160]);
-        let wav = encode_wav_from_rtp(&[a, b], 0).expect("must produce a wav");
+        let wav = encode_wav_from_rtp(&[a, b], 0, 0.0).expect("must produce a wav");
         // Only the two real packets — no silence inserted.
         assert_eq!(wav.len(), 44 + 2 * 160 * 2);
+    }
+
+    /// The two legs of a call must share one time origin. A leg that
+    /// answers late is rendered against the *call's* zero, so its
+    /// recording starts with the silence that really preceded it —
+    /// and playing both legs together reproduces the call instead of
+    /// two unrelated recordings.
+    #[test]
+    fn a_late_leg_starts_with_the_silence_that_preceded_it() {
+        // The call's first packet is at t=0 (leg B). Leg A only
+        // starts 5 seconds later.
+        let base = 0.0f64;
+        let b = pkt_at(0, 1, 0.0, vec![0xFF; 160]);
+        let a = pkt_at(0, 1, 5.0, vec![0xFF; 160]);
+
+        // Leg B: its own audio starts right away.
+        let wav_b = encode_wav_from_rtp(&[b], 0, base).expect("must produce a wav");
+        assert_eq!(wav_b.len(), 44 + 160 * 2);
+
+        // Leg A: five seconds of silence, then its audio.
+        let wav_a = encode_wav_from_rtp(&[a], 0, base).expect("must produce a wav");
+        // 5 s at 8 kHz = 40,000 samples of silence, then the packet.
+        assert_eq!(wav_a.len(), 44 + (40_000 + 160) * 2);
+
+        // And the silence is really there: the first sample of leg A
+        // is zero, the sample where its packet starts is not.
+        assert_eq!(i16::from_le_bytes(wav_a[44..46].try_into().unwrap()), 0);
+        let first_audio = 44 + 40_000 * 2;
+        assert_eq!(
+            i16::from_le_bytes(wav_a[first_audio..first_audio + 2].try_into().unwrap()),
+            0,
+            "the packet itself is u-law silence"
+        );
+    }
+
+    /// The leading silence is capped, so a corrupt timestamp cannot
+    /// blow the file up into megabytes of silence.
+    #[test]
+    fn a_corrupt_leading_timestamp_is_capped() {
+        let a = pkt_at(0, 1, 100_000.0, vec![0xFF; 160]);
+        let wav = encode_wav_from_rtp(&[a], 0, 0.0).expect("must produce a wav");
+        // 600 s cap + one packet.
+        assert_eq!(wav.len(), 44 + (600 * 8000 + 160) * 2);
     }
 
     #[test]
     fn contiguous_packets_produce_no_silence() {
         let a = pkt_at(0, 1, 0.0, vec![0xFF; 160]);
         let b = pkt_at(0, 2, 0.02, vec![0xFF; 160]);
-        let wav = encode_wav_from_rtp(&[a, b], 0).expect("must produce a wav");
+        let wav = encode_wav_from_rtp(&[a, b], 0, 0.0).expect("must produce a wav");
         assert_eq!(wav.len(), 44 + 2 * 160 * 2);
     }
 
@@ -486,7 +546,9 @@ mod tests {
         assert_eq!(packets.len(), 2);
         assert!(packets.iter().all(|p| p.payload_type == PT_PCMU));
 
-        let wav = encode_wav_from_rtp(&packets, PT_PCMU).expect("must produce a wav");
+        // The endpoint renders a leg against the call's first packet.
+        let base = packets[0].arrival_secs;
+        let wav = encode_wav_from_rtp(&packets, PT_PCMU, base).expect("must produce a wav");
 
         // Container shape
         assert_eq!(&wav[0..4], b"RIFF");
@@ -532,7 +594,8 @@ mod tests {
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].payload_type, PT_PCMA);
 
-        let wav = encode_wav_from_rtp(&packets, PT_PCMA).expect("must produce a wav");
+        let base = packets[0].arrival_secs;
+        let wav = encode_wav_from_rtp(&packets, PT_PCMA, base).expect("must produce a wav");
         assert_eq!(wav.len(), 44 + 320);
         // 0xD5 is A-law's positive zero: +8 (its smallest step).
         assert_eq!(i16::from_le_bytes(wav[44..46].try_into().unwrap()), 8);

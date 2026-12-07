@@ -332,6 +332,13 @@ stream stays a pause instead of being squeezed out. That keeps the
 playback in step with the media timeline — the second you hear is the
 second the playback marker points at.
 
+Each leg is rendered against the **call's** first RTP packet, not
+against its own first packet. Both legs therefore share one time
+origin: a leg that answers late starts with the silence that really
+preceded it, and playing the two legs together reproduces the call
+instead of two unrelated recordings. (The leading silence is capped at
+600 s so a corrupt timestamp cannot produce a gigantic file.)
+
 The CDR detail page renders one `<audio>` player per G.711 leg
 automatically; non-G.711 legs get no player at all.
 
@@ -345,6 +352,7 @@ pcap.
 | `a_to_b` / `b_to_a` | per-bucket stats of the two directions. Every bucket carries `time_offset_secs` — seconds from the **first RTP packet of the whole call** |
 | `a_leg_label` / `b_leg_label` | the two endpoints of the call |
 | `a_start_secs` / `b_start_secs` | where each leg's media starts on that shared timeline |
+| `a_end_secs` / `b_end_secs` | where each leg's media ends on that shared timeline. The span between the two is that leg's RTP duration — the two legs of a call routinely differ (one side answers late, one side hangs up first) |
 | `duration_secs` | span of the media — first packet to last packet |
 
 Both legs share one clock (the first RTP packet of the call), so the
@@ -366,6 +374,11 @@ The CDR detail page renders that chart as the **Media timeline** panel:
   the browser from each leg's own WAV (logarithmic frequency axis,
   100 Hz .. 4 kHz), so they cost the server nothing. Only the legs
   with decodable G.711 audio get a row;
+- a **bracket** under each row marks where that leg actually carried
+  RTP, and a summary line spells the two spans out ("A RTP 0:09.3 ->
+  0:14.5 (5.2 s) . B RTP 0:02.1 -> 0:15.1 (13.0 s)"). Without it there
+  is no way to tell "this leg was silent here" from "this leg had no
+  media at all here";
 - a **play / stop button** that plays every G.711 leg of the call at
   once, with a marker on the timeline showing the playback position of
   the running stream.

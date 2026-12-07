@@ -52,15 +52,21 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   and A-law are decoded in-process (8 kHz mono 16-bit PCM); the samples
   are placed at their pcap arrival times and the gaps are filled with
   silence, so the recording runs in real time and stays in step with
-  the media timeline. The detail page renders a player per G.711 leg —
+  the media timeline. Each leg is rendered against the **call's** first
+  RTP packet, so both legs share one time origin — playing them
+  together reproduces the call instead of two unrelated recordings.
+  The detail page renders a player per G.711 leg —
   legs on other codecs get no player rather than a dead button.
 - **Media timeline** on the CDR detail page — the jitter / MOS chart
   with a **spectrogram band** above it: one row per leg (A on top, B
   below), all drawn on the same time axis so the streams can be
   compared second by second (computed in the browser from each leg's
-  own WAV, logarithmic frequency axis). Plus a **play / stop button**
-  that plays every G.711 leg of the call at once, and a marker on the
-  timeline showing the playback position of the running stream.
+  own WAV, logarithmic frequency axis). A bracket under each row marks
+  where that leg actually carried RTP, and a summary line spells the
+  spans out ("A RTP 0:09.3 -> 0:14.5 (5.2 s)"). Plus a **play / stop
+  button** that plays every G.711 leg of the call at once, in sync,
+  and a marker on the timeline showing the playback position of the
+  running stream.
 - **PCAP download**
   - `GET /pcap/:cdr_id` — single merged SIP + RTP pcap, streamed
     byte-for-byte from the minute's `tar.zst` (no full-archive load),

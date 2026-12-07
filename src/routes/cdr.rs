@@ -1164,6 +1164,8 @@ pub async fn rtp_chart_json(
         // are placed with these.
         "a_start_secs": stats.a_start_secs,
         "b_start_secs": stats.b_start_secs,
+        "a_end_secs": stats.a_end_secs,
+        "b_end_secs": stats.b_end_secs,
         "duration_secs": stats.duration_secs,
     });
     Ok((
@@ -1240,6 +1242,23 @@ pub async fn cdr_audio_wav(
 
     let packets = cdr::rtp_pcap::parse_rtp_packets_from_pcap(&pcap_bytes);
 
+    // The call's time zero: the arrival time of the first RTP packet
+    // of the whole call, whichever leg it belongs to. Both legs are
+    // rendered against it, so they share one time origin — playing
+    // them together reproduces the call instead of two unrelated
+    // recordings that happen to sit next to each other. A leg that
+    // answers late therefore starts with the silence that really
+    // preceded it.
+    let call_base_secs = packets
+        .iter()
+        .map(|p| p.arrival_secs)
+        .fold(f64::INFINITY, f64::min);
+    let call_base_secs = if call_base_secs.is_finite() {
+        call_base_secs
+    } else {
+        0.0
+    };
+
     // Direction filter: packets whose source is this leg's RTP
     // sender. When the leg's address is unknown we cannot split the
     // streams, so we take every G.711 packet instead of nothing —
@@ -1289,7 +1308,7 @@ pub async fn cdr_audio_wav(
         }
     };
 
-    let Some(wav) = cdr::wav::encode_wav_from_rtp(&leg_packets, payload_type) else {
+    let Some(wav) = cdr::wav::encode_wav_from_rtp(&leg_packets, payload_type, call_base_secs) else {
         return Err(AppError::NotFound);
     };
 
@@ -2233,8 +2252,8 @@ const MEDIA_TIMELINE_JS: &str = r##"
   const legLabels = { a: '', b: '' };
   // Playback position on the timeline, in seconds. null = not playing.
   let playheadSec = null;
-  // Per-leg media start on the shared timeline.
-  let timeline = { aStart: 0, bStart: 0, duration: 0 };
+  // Per-leg media span on the shared timeline.
+  let timeline = { aStart: 0, bStart: 0, aEnd: 0, bEnd: 0, duration: 0 };
   let rafId = null;
 
   function audioFor(leg) {
@@ -2259,6 +2278,37 @@ const MEDIA_TIMELINE_JS: &str = r##"
     const m = Math.floor(s / 60);
     const r = s - m * 60;
     return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r.toFixed(1);
+  }
+  // A short clock for the span labels: "0:09.3".
+  function fmtClock(sec) {
+    const s = Math.max(0, sec);
+    const m = Math.floor(s / 60);
+    const r = s - m * 60;
+    return m + ':' + (r < 10 ? '0' : '') + r.toFixed(1);
+  }
+  // Where a leg actually carried RTP, on the shared timeline. The two
+  // legs of a call routinely cover different stretches of it — one
+  // side answers late, one side hangs up first.
+  function legSpan(leg) {
+    const start = leg === 'a' ? timeline.aStart : timeline.bStart;
+    const end = leg === 'a' ? timeline.aEnd : timeline.bEnd;
+    if (!end || end <= start) return null;
+    return { start: start, end: end };
+  }
+  // A one-line summary of both legs' RTP spans. This is the answer to
+  // "how long did each side actually send media for?".
+  function updateSummary() {
+    const el = document.getElementById('media-summary');
+    if (!el) return;
+    const parts = [];
+    ['a', 'b'].forEach(function(leg) {
+      const span = legSpan(leg);
+      if (!span) return;
+      parts.push(leg.toUpperCase() + ' RTP ' + fmtClock(span.start) +
+        '→' + fmtClock(span.end) + ' (' +
+        (span.end - span.start).toFixed(1) + ' s)');
+    });
+    el.textContent = parts.length ? parts.join(' · ') : '';
   }
   function redraw() {
     if (!chart) return;
@@ -2437,8 +2487,14 @@ const MEDIA_TIMELINE_JS: &str = r##"
     if (!audio) return null;
     const img = buildSpectrogram(audio, 1000, 160);
     if (!img) return null;
-    const start = leg === 'a' ? timeline.aStart : timeline.bStart;
-    const spec = { canvas: img, startSec: start, endSec: start + audio.duration };
+    // The WAV is rendered against the call's time zero, so the image
+    // starts at 0 and covers the whole call span -- including the
+    // silence before this leg's first packet. That is what lines the
+    // two rows up with each other.
+    const span = timeline.duration > 0
+      ? Math.min(audio.duration, timeline.duration)
+      : audio.duration;
+    const spec = { canvas: img, startSec: 0, endSec: span };
     specs[leg] = spec;
     return spec;
   }
@@ -2489,6 +2545,32 @@ const MEDIA_TIMELINE_JS: &str = r##"
         }
       }
       ctx.restore();
+
+      // The leg's own RTP span, marked with a bracket along the
+      // bottom edge of the row. The spectrogram image covers the
+      // whole call span (the WAV carries the leading silence), so
+      // without the bracket there is no way to tell "this leg was
+      // silent here" from "this leg had no media at all here".
+      const span = legSpan(row.leg);
+      if (span) {
+        const xs = c.scales.x.getPixelForValue(span.start);
+        const xe = c.scales.x.getPixelForValue(span.end);
+        if (xe > xs) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(230,233,239,0.8)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(xs, row.y1 - 1);
+          ctx.lineTo(xe, row.y1 - 1);
+          ctx.moveTo(xs, row.y1 - 6);
+          ctx.lineTo(xs, row.y1 - 1);
+          ctx.moveTo(xe, row.y1 - 6);
+          ctx.lineTo(xe, row.y1 - 1);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
       // The leg label, on a small dark plate so it stays readable
       // over the spectrogram.
       const text = row.leg.toUpperCase() + (row.ip ? ' · ' + row.ip : '');
@@ -2550,7 +2632,10 @@ const MEDIA_TIMELINE_JS: &str = r##"
     rafId = null;
     const act = activeLeg();
     if (act) {
-      playheadSec = act.start + act.el.currentTime;
+      // Both legs' WAVs start at the call's time zero, so the
+      // element's current time IS the call time — no per-leg offset
+      // any more.
+      playheadSec = act.el.currentTime;
       if (posLabel) {
         posLabel.textContent = fmtSec(playheadSec) + ' · ' +
           act.leg.toUpperCase() + ' leg';
@@ -2651,7 +2736,10 @@ const MEDIA_TIMELINE_JS: &str = r##"
       }
       timeline.aStart = data.a_start_secs || 0;
       timeline.bStart = data.b_start_secs || 0;
+      timeline.aEnd = data.a_end_secs || 0;
+      timeline.bEnd = data.b_end_secs || 0;
       timeline.duration = data.duration_secs || 0;
+      updateSummary();
 
       chart = new Chart(canvas, {
         type: 'line',
@@ -2820,7 +2908,7 @@ fn render_rtp_chart_panel(
              ▶ Play all streams\
            </button>\
            <span id=\"media-position\" class=\"muted small\">—</span>\
-           <span class=\"muted small\">spectrogram: every leg, one row each, same time axis</span>\
+           <span id=\"media-summary\" class=\"muted small\"></span>\
          </div>\
          <div class=\"rtp-chart-container\">\
            <canvas id=\"rtp-chart\" height=\"440\" aria-label=\"RTP jitter / MOS timeline\"></canvas>\
@@ -2831,8 +2919,9 @@ fn render_rtp_chart_panel(
          <p class=\"muted small media-hint\">\
            Above the chart: the voice spectrogram of every leg, one row each\
            (A on top, B below) on the same time axis — frequency on the\
-           vertical axis, logarithmic scale. The pink marker is the playback\
-           position of the running stream.\
+           vertical axis, logarithmic scale. The bracket under a row marks\
+           where that leg actually carried RTP; the pink line is the\
+           playback position of the running stream.\
          </p>\
          <script>{js}</script>",
         js = js,

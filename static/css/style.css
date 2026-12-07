@@ -1013,6 +1013,9 @@ table.rtp-audio th {
   font-variant-numeric: tabular-nums;
   min-width: 110px;
 }
+#media-summary {
+  font-variant-numeric: tabular-nums;
+}
 .media-hint {
   margin: 2px 0 0;
 }

@@ -121,6 +121,11 @@ pub struct RtpStatsByDirection {
     /// Offset (seconds) of the first B→A packet from the common time
     /// zero — where the B leg's audio starts.
     pub b_start_secs: f64,
+    /// Where the A leg's media ends on the shared timeline — the
+    /// arrival time of its last packet, from the common time zero.
+    pub a_end_secs: f64,
+    /// Where the B leg's media ends on the shared timeline.
+    pub b_end_secs: f64,
     /// Span (seconds) of the media: last packet minus the common time
     /// zero.
     pub duration_secs: f64,
@@ -281,6 +286,8 @@ pub fn compute_rtp_stats(
             b_to_a: Vec::new(),
             a_start_secs: 0.0,
             b_start_secs: 0.0,
+            a_end_secs: 0.0,
+            b_end_secs: 0.0,
             duration_secs: 0.0,
         };
     }
@@ -314,13 +321,15 @@ pub fn compute_rtp_stats(
         }
     }
 
-    let (a, a_start_secs) = bucket_one_direction(a_to_b, bucket_secs, base_secs);
-    let (b, b_start_secs) = bucket_one_direction(b_to_a, bucket_secs, base_secs);
+    let (a, a_start_secs, a_end_secs) = bucket_one_direction(a_to_b, bucket_secs, base_secs);
+    let (b, b_start_secs, b_end_secs) = bucket_one_direction(b_to_a, bucket_secs, base_secs);
     RtpStatsByDirection {
         a_to_b: a,
         b_to_a: b,
         a_start_secs,
         b_start_secs,
+        a_end_secs,
+        b_end_secs,
         duration_secs,
     }
 }
@@ -382,15 +391,18 @@ fn estimate_clock_rate_hz(packets: &[RtpPacket]) -> f64 {
 /// the media timeline, the spectrogram and the playback marker all
 /// use that same axis.
 ///
-/// Returns the buckets plus this direction's own start offset from
-/// the common zero (0.0 when the direction has no packets).
+/// Returns the buckets plus this direction's own start and end
+/// offsets from the common zero (0.0 when the direction has no
+/// packets). The span between the two is the leg's RTP duration —
+/// the two legs of a call routinely differ (one side answers late,
+/// one side hangs up first) and the panel shows both.
 fn bucket_one_direction(
     mut packets: Vec<RtpPacket>,
     bucket_secs: f64,
     base_secs: f64,
-) -> (Vec<RtpStatsBucket>, f64) {
+) -> (Vec<RtpStatsBucket>, f64, f64) {
     if packets.is_empty() {
-        return (Vec::new(), 0.0);
+        return (Vec::new(), 0.0, 0.0);
     }
     // Sort by wall-clock arrival — pcap record headers are
     // mostly monotonic but not guaranteed across SSRCs.
@@ -416,13 +428,15 @@ fn bucket_one_direction(
         .unwrap_or(0);
     packets.retain(|p| p.ssrc == dominant_ssrc);
     if packets.is_empty() {
-        return (Vec::new(), 0.0);
+        return (Vec::new(), 0.0, 0.0);
     }
 
     let clock_hz = estimate_clock_rate_hz(&packets);
     let t0 = packets[0].arrival_secs;
     // Where this direction's media starts on the shared timeline.
     let start_offset_secs = (t0 - base_secs).max(0.0);
+    // ... and where it ends.
+    let end_offset_secs = (packets[packets.len() - 1].arrival_secs - base_secs).max(0.0);
 
     // Group packets by bucket index.
     let mut buckets: Vec<Vec<&RtpPacket>> = Vec::new();
@@ -531,7 +545,7 @@ fn bucket_one_direction(
             packet_count: group.len() as u32,
         });
     }
-    (out, start_offset_secs)
+    (out, start_offset_secs, end_offset_secs)
 }
 
 #[cfg(test)]
