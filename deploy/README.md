@@ -85,6 +85,9 @@ rusto-voip-mon 0.1.0 (commit 662278b, built 2026-12-08T06:12:33Z)
 
 * `Restart=on-failure` — a clean exit stops the unit; a crash brings it
   back after 5 seconds.
+* The unit drops **all** capabilities (`CapabilityBoundingSet=`), so
+  `LISTEN` must be a port above 1024 — the default `0.0.0.0:8080` is
+  fine. Put a reverse proxy in front if you need port 80/443.
 * The service runs with `ProtectSystem=strict`: it can write nowhere
   except `/tmp` (which is private). If you point `PCAP_DIR` somewhere
   the app needs to write to, that will not work — the app only ever
