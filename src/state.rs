@@ -5,7 +5,7 @@ use sqlx::MySqlPool;
 use crate::auth::session::SessionUser;
 use crate::auth::token::TokenStore;
 use crate::config::Config;
-use crate::db::{IpColumnShape, ReasonSchema};
+use crate::db::{IpColumnShape, ReasonSchema, SensorSchema};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +25,12 @@ pub struct AppState {
     /// column renders empty and the reason filter is skipped —
     /// instead of every query failing with "Unknown column".
     pub reason_schema: Arc<ReasonSchema>,
+    /// Cached at boot via [`crate::db::detect_sensor_schema`].
+    /// Tells the sensor admin UI which of the editable columns the
+    /// live `sensors` table actually has. A column that isn't there
+    /// is neither shown nor written — instead of every query failing
+    /// with "Unknown column 'disable' in 'field list'".
+    pub sensor_schema: Arc<SensorSchema>,
 }
 
 impl AppState {

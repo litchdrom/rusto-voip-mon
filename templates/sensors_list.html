@@ -54,7 +54,9 @@
       </td>
       <td class="num">{{ row.cdr_count }}</td>
       <td>
-        {% if row.sensor.disable %}
+        {% if !row.sensor.has_disable %}
+          <span class="muted" title="This install's `sensors` table has no `disable` column.">—</span>
+        {% else if row.sensor.disable %}
           <span class="badge badge-disabled" title="Disabled only hides the sensor from the active lists — the probe keeps capturing. Same caveat as VoIPmonitor's own GUI flag.">disabled</span>
         {% else %}
           <span class="badge badge-active">active</span>

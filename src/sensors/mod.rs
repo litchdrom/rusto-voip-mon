@@ -38,6 +38,7 @@ use serde::Serialize;
 use sqlx::{MySqlPool, Row};
 use std::collections::BTreeMap;
 
+use crate::db::SensorSchema;
 use crate::error::AppResult;
 
 /// One row of the `sensors` table, projected down to the fields the
@@ -65,7 +66,12 @@ pub struct Sensor {
     pub name: Option<String>,
     pub host: Option<String>,
     pub port: Option<i32>,
+    /// The "Disabled" flag. Always `false` when the live table has
+    /// no such column — see [`Sensor::has_disable`].
     pub disable: bool,
+    /// Whether the live `sensors` table has a "disabled" column at
+    /// all. When it doesn't, the flag is neither shown nor written.
+    pub has_disable: bool,
     pub local_spool: Option<String>,
     /// All other sensors-table columns, in stable alphabetical order
     /// (so the advanced-view render is deterministic). Each value is
@@ -208,26 +214,28 @@ pub struct ParsedSensorEdit {
 /// stable sequence. Includes disabled ones — they're filtered at
 /// display time, not at fetch time, because the operator may want to
 /// re-enable them.
-pub async fn list_all(pool: &MySqlPool) -> AppResult<Vec<Sensor>> {
-    let rows = sqlx::query(
-        "SELECT id_sensor, name, host, port, disable, local_spool \
-           FROM sensors ORDER BY id_sensor ASC",
-    )
-    .fetch_all(pool)
-    .await?;
+///
+/// Only the columns the live table actually has are selected — see
+/// [`SensorSchema`].
+pub async fn list_all(pool: &MySqlPool, schema: &SensorSchema) -> AppResult<Vec<Sensor>> {
+    let cols = selected_columns(schema);
+    let sql = format!(
+        "SELECT {} FROM sensors ORDER BY id_sensor ASC",
+        cols.join(", ")
+    );
+    let rows = sqlx::query(&sql).fetch_all(pool).await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let id_sensor: u32 = r.try_get("id_sensor")?;
         out.push(Sensor {
             id_sensor,
-            name: r.try_get("name").ok(),
-            host: r.try_get("host").ok(),
-            port: r.try_get("port").ok(),
-            disable: r.try_get::<Option<i8>, _>("disable")
-                .map(|v| v.unwrap_or(0) != 0)
-                .unwrap_or(false),
-            local_spool: r.try_get("local_spool").ok(),
+            name: read_text(&r, schema.name_col),
+            host: read_text(&r, schema.host_col),
+            port: read_port(&r, schema.port_col),
+            disable: read_flag(&r, schema.disable_col).unwrap_or(false),
+            has_disable: schema.has_disable(),
+            local_spool: read_text(&r, schema.local_spool_col),
             // List view doesn't load the extras — saves the round-trip
             // on every page render. Edit view calls `get_by_id_sensor`
             // which does the full SELECT *.
@@ -237,10 +245,57 @@ pub async fn list_all(pool: &MySqlPool) -> AppResult<Vec<Sensor>> {
     Ok(out)
 }
 
+/// The columns the app selects from `sensors` — only the ones the
+/// live table really has, plus `id_sensor` which every version has.
+fn selected_columns(schema: &SensorSchema) -> Vec<&'static str> {
+    let mut cols = vec!["id_sensor"];
+    if let Some(c) = schema.name_col {
+        cols.push(c);
+    }
+    if let Some(c) = schema.host_col {
+        cols.push(c);
+    }
+    if let Some(c) = schema.port_col {
+        cols.push(c);
+    }
+    if let Some(c) = schema.disable_col {
+        cols.push(c);
+    }
+    if let Some(c) = schema.local_spool_col {
+        cols.push(c);
+    }
+    cols
+}
+
+/// Read a text column, if the table has it.
+fn read_text(row: &sqlx::mysql::MySqlRow, col: Option<&'static str>) -> Option<String> {
+    col.and_then(|c| row.try_get::<Option<String>, _>(c).ok().flatten())
+}
+
+/// Read the port column, if the table has it.
+fn read_port(row: &sqlx::mysql::MySqlRow, col: Option<&'static str>) -> Option<i32> {
+    col.and_then(|c| row.try_get::<Option<i32>, _>(c).ok().flatten())
+}
+
+/// Read the "disabled" flag, if the table has it.
+fn read_flag(row: &sqlx::mysql::MySqlRow, col: Option<&'static str>) -> Option<bool> {
+    col.map(|c| {
+        row.try_get::<Option<i8>, _>(c)
+            .ok()
+            .flatten()
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    })
+}
+
 /// Fetch one sensor by its `id_sensor`, including the full row
 /// (used to populate the "advanced" context in the edit form).
 /// Returns `Ok(None)` if no row matches.
-pub async fn get_by_id_sensor(pool: &MySqlPool, id_sensor: u32) -> AppResult<Option<Sensor>> {
+pub async fn get_by_id_sensor(
+    pool: &MySqlPool,
+    schema: &SensorSchema,
+    id_sensor: u32,
+) -> AppResult<Option<Sensor>> {
     let row = sqlx::query("SELECT * FROM sensors WHERE id_sensor = ? LIMIT 1")
         .bind(id_sensor)
         .fetch_optional(pool)
@@ -248,26 +303,66 @@ pub async fn get_by_id_sensor(pool: &MySqlPool, id_sensor: u32) -> AppResult<Opt
     let Some(row) = row else {
         return Ok(None);
     };
-    Ok(Some(row_to_sensor(&row)?))
+    Ok(Some(row_to_sensor(&row, schema)?))
 }
 
 /// Create a new sensor row. `id_sensor` must be unique (VoIPmonitor
 /// enforces a UNIQUE index on it) — we don't pre-check, MySQL will
 /// surface the dup-key error which `sqlx` maps to `sqlx::Error`.
-pub async fn create(pool: &MySqlPool, id_sensor: u32, edit: &ParsedSensorEdit) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO sensors \
-            (id_sensor, name, host, port, disable, local_spool) \
-         VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(id_sensor)
-    .bind(&edit.name)
-    .bind(&edit.host)
-    .bind(edit.port.map(|p| p as i32))
-    .bind(if edit.disable { 1_i8 } else { 0_i8 })
-    .bind(&edit.local_spool)
-    .execute(pool)
-    .await?;
+///
+/// Only the columns the live table has are written.
+pub async fn create(
+    pool: &MySqlPool,
+    schema: &SensorSchema,
+    id_sensor: u32,
+    edit: &ParsedSensorEdit,
+) -> AppResult<()> {
+    let mut cols: Vec<&'static str> = vec!["id_sensor"];
+    let mut placeholders: Vec<&str> = vec!["?"];
+    if schema.name_col.is_some() {
+        cols.push("name");
+        placeholders.push("?");
+    }
+    if schema.host_col.is_some() {
+        cols.push("host");
+        placeholders.push("?");
+    }
+    if schema.port_col.is_some() {
+        cols.push("port");
+        placeholders.push("?");
+    }
+    if schema.disable_col.is_some() {
+        cols.push("disable");
+        placeholders.push("?");
+    }
+    if schema.local_spool_col.is_some() {
+        cols.push("local_spool");
+        placeholders.push("?");
+    }
+    let sql = format!(
+        "INSERT INTO sensors ({}) VALUES ({})",
+        cols.join(", "),
+        placeholders.join(", ")
+    );
+
+    let mut q = sqlx::query(&sql);
+    q = q.bind(id_sensor);
+    if schema.name_col.is_some() {
+        q = q.bind(&edit.name);
+    }
+    if schema.host_col.is_some() {
+        q = q.bind(&edit.host);
+    }
+    if schema.port_col.is_some() {
+        q = q.bind(edit.port.map(|p| p as i32));
+    }
+    if schema.disable_col.is_some() {
+        q = q.bind(if edit.disable { 1_i8 } else { 0_i8 });
+    }
+    if schema.local_spool_col.is_some() {
+        q = q.bind(&edit.local_spool);
+    }
+    q.execute(pool).await?;
     Ok(())
 }
 
@@ -289,28 +384,6 @@ impl ChangedFields {
     /// and no statement should be sent at all.
     pub fn is_empty(&self) -> bool {
         !(self.name || self.host || self.port || self.disable || self.local_spool)
-    }
-
-    /// The column names this set covers, in the order [`update`]
-    /// writes them. Fixed strings — never user input.
-    fn columns(&self) -> Vec<&'static str> {
-        let mut cols = Vec::with_capacity(5);
-        if self.name {
-            cols.push("name");
-        }
-        if self.host {
-            cols.push("host");
-        }
-        if self.port {
-            cols.push("port");
-        }
-        if self.disable {
-            cols.push("disable");
-        }
-        if self.local_spool {
-            cols.push("local_spool");
-        }
-        cols
     }
 }
 
@@ -367,42 +440,85 @@ fn norm_opt(v: &str) -> Option<String> {
 /// surface a 404.
 pub async fn update(
     pool: &MySqlPool,
+    schema: &SensorSchema,
     id_sensor: u32,
     edit: &ParsedSensorEdit,
     changed: &ChangedFields,
 ) -> AppResult<u64> {
-    let columns = changed.columns();
-    if columns.is_empty() {
+    let sets = update_columns(schema, changed, edit);
+    if sets.is_empty() {
         return Ok(0);
     }
-    let sql = update_sql(&columns);
+    let sql = update_statement(&sets);
 
     let mut q = sqlx::query(&sql);
-    for col in &columns {
-        q = match *col {
-            "name" => q.bind(&edit.name),
-            "host" => q.bind(&edit.host),
-            "port" => q.bind(edit.port.map(|p| p as i32)),
-            "disable" => q.bind(if edit.disable { 1_i8 } else { 0_i8 }),
-            "local_spool" => q.bind(&edit.local_spool),
-            _ => q,
+    for (_, v) in &sets {
+        q = match v {
+            ColValue::Text(t) => q.bind(t),
+            ColValue::Port(p) => q.bind(*p),
+            ColValue::Flag(f) => q.bind(if *f { 1_i8 } else { 0_i8 }),
         };
     }
     let res = q.bind(id_sensor).execute(pool).await?;
     Ok(res.rows_affected())
 }
 
-/// The UPDATE statement for a set of changed columns.
+/// Map the changed *fields* onto the columns the live table has.
 ///
-/// The column names come from the fixed set in
-/// [`ChangedFields::columns`], never from user input, so the assembled
-/// statement cannot be injected into.
-fn update_sql(columns: &[&'static str]) -> String {
-    let assignments: Vec<String> = columns.iter().map(|c| format!("{c} = ?")).collect();
+/// A field whose column the table doesn't have is skipped — it can't
+/// be written, and naming it would fail with "Unknown column".
+fn update_columns<'a>(
+    schema: &SensorSchema,
+    changed: &ChangedFields,
+    edit: &'a ParsedSensorEdit,
+) -> Vec<(&'static str, ColValue<'a>)> {
+    let mut sets: Vec<(&'static str, ColValue<'a>)> = Vec::with_capacity(5);
+    if changed.name {
+        if let Some(c) = schema.name_col {
+            sets.push((c, ColValue::Text(edit.name.as_ref())));
+        }
+    }
+    if changed.host {
+        if let Some(c) = schema.host_col {
+            sets.push((c, ColValue::Text(edit.host.as_ref())));
+        }
+    }
+    if changed.port {
+        if let Some(c) = schema.port_col {
+            sets.push((c, ColValue::Port(edit.port.map(|p| p as i32))));
+        }
+    }
+    if changed.disable {
+        if let Some(c) = schema.disable_col {
+            sets.push((c, ColValue::Flag(edit.disable)));
+        }
+    }
+    if changed.local_spool {
+        if let Some(c) = schema.local_spool_col {
+            sets.push((c, ColValue::Text(edit.local_spool.as_ref())));
+        }
+    }
+    sets
+}
+
+/// The UPDATE statement for a set of columns.
+///
+/// The column names come from the schema probe (a fixed, small set of
+/// upstream names), never from user input, so the assembled statement
+/// cannot be injected into.
+fn update_statement(sets: &[(&'static str, ColValue<'_>)]) -> String {
+    let assignments: Vec<String> = sets.iter().map(|(c, _)| format!("{c} = ?")).collect();
     format!(
         "UPDATE sensors SET {} WHERE id_sensor = ?",
         assignments.join(", ")
     )
+}
+
+/// The value written into one column of the UPDATE.
+enum ColValue<'a> {
+    Text(Option<&'a String>),
+    Port(Option<i32>),
+    Flag(bool),
 }
 
 /// Hard-delete a sensor row. CDR rows reference `id_sensor` but
@@ -422,16 +538,23 @@ pub async fn delete(pool: &MySqlPool, id_sensor: u32) -> AppResult<u64> {
 /// it twice is a no-op.
 ///
 /// Returns the count of newly inserted rows so the caller can log it.
-pub async fn backfill_from_cdr(pool: &MySqlPool) -> AppResult<u64> {
+pub async fn backfill_from_cdr(pool: &MySqlPool, schema: &SensorSchema) -> AppResult<u64> {
     // INSERT ... SELECT ... WHERE NOT EXISTS is one roundtrip and
-    // atomic — no race against concurrent calls.
-    let res = sqlx::query(
-        "INSERT IGNORE INTO sensors (id_sensor, name) \
-         SELECT DISTINCT id_sensor, NULL FROM cdr \
-          WHERE id_sensor IS NOT NULL",
-    )
-    .execute(pool)
-    .await?;
+    // atomic — no race against concurrent calls. The `name` column is
+    // only included when the live table has it.
+    let (cols, values) = if schema.name_col.is_some() {
+        (
+            "(id_sensor, name)",
+            "SELECT DISTINCT id_sensor, NULL FROM cdr WHERE id_sensor IS NOT NULL",
+        )
+    } else {
+        (
+            "(id_sensor)",
+            "SELECT DISTINCT id_sensor FROM cdr WHERE id_sensor IS NOT NULL",
+        )
+    };
+    let sql = format!("INSERT IGNORE INTO sensors {cols} {values}");
+    let res = sqlx::query(&sql).execute(pool).await?;
     Ok(res.rows_affected())
 }
 
@@ -439,20 +562,18 @@ pub async fn backfill_from_cdr(pool: &MySqlPool) -> AppResult<u64> {
 /// the focused [`Sensor`] struct, with `extras` populated from every
 /// column we don't surface explicitly. Kept alphabetical for stable
 /// "Advanced" rendering.
-fn row_to_sensor(row: &sqlx::mysql::MySqlRow) -> AppResult<Sensor> {
+fn row_to_sensor(row: &sqlx::mysql::MySqlRow, schema: &SensorSchema) -> AppResult<Sensor> {
     let id_sensor: u32 = row.try_get("id_sensor")?;
     let extras = collect_extras(row);
 
     Ok(Sensor {
         id_sensor,
-        name: row.try_get("name").ok(),
-        host: row.try_get("host").ok(),
-        port: row.try_get("port").ok(),
-        disable: row
-            .try_get::<Option<i8>, _>("disable")
-            .map(|v| v.unwrap_or(0) != 0)
-            .unwrap_or(false),
-        local_spool: row.try_get("local_spool").ok(),
+        name: read_text(row, schema.name_col),
+        host: read_text(row, schema.host_col),
+        port: read_port(row, schema.port_col),
+        disable: read_flag(row, schema.disable_col).unwrap_or(false),
+        has_disable: schema.has_disable(),
+        local_spool: read_text(row, schema.local_spool_col),
         extras,
     })
 }
@@ -752,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_fields_columns_follow_the_flags() {
+    fn changed_fields_is_empty_when_nothing_was_touched() {
         let changed = ChangedFields {
             name: true,
             host: false,
@@ -760,13 +881,12 @@ mod tests {
             disable: false,
             local_spool: true,
         };
-        assert_eq!(changed.columns(), vec!["name", "port", "local_spool"]);
         assert!(!changed.is_empty());
         assert!(ChangedFields::default().is_empty());
     }
 
     #[test]
-    fn update_sql_lists_only_the_changed_columns() {
+    fn the_update_touches_only_the_changed_columns() {
         let changed = ChangedFields {
             name: true,
             host: false,
@@ -774,11 +894,85 @@ mod tests {
             disable: false,
             local_spool: true,
         };
+        let parsed = parse_edit_form(&edit_with_spool(
+            Some("Webitel-STAGING"),
+            Some("10.0.0.1"),
+            Some("5029"),
+            false,
+            Some("/var/spool"),
+        ))
+        .expect("valid");
+        let sets = update_columns(&SensorSchema::FULL, &changed, &parsed);
         assert_eq!(
-            update_sql(&changed.columns()),
+            update_statement(&sets),
             "UPDATE sensors SET name = ?, port = ?, local_spool = ? WHERE id_sensor = ?"
         );
-        // A save that changed nothing must not produce a statement.
-        assert!(ChangedFields::default().columns().is_empty());
+    }
+
+    #[test]
+    fn a_column_the_table_does_not_have_is_skipped() {
+        // The live table has no `disable` column — the field is
+        // changed, but the statement must not name the column.
+        let schema = SensorSchema {
+            name_col: Some("name"),
+            host_col: Some("host"),
+            port_col: Some("port"),
+            disable_col: None,
+            local_spool_col: Some("local_spool"),
+        };
+        let parsed = parse_edit_form(&edit_with_spool(
+            Some("Webitel-STAGING"),
+            Some("10.0.0.1"),
+            Some("5029"),
+            true,
+            Some("/var/spool"),
+        ))
+        .expect("valid");
+        let changed = ChangedFields {
+            name: true,
+            disable: true,
+            ..Default::default()
+        };
+        let sets = update_columns(&schema, &changed, &parsed);
+        assert_eq!(
+            update_statement(&sets),
+            "UPDATE sensors SET name = ? WHERE id_sensor = ?"
+        );
+    }
+
+    #[test]
+    fn the_alternate_disable_spelling_is_used_as_is() {
+        // Some VoIPmonitor builds call the column `disabled`.
+        let schema = SensorSchema {
+            disable_col: Some("disabled"),
+            ..SensorSchema::EMPTY
+        };
+        let parsed = parse_edit_form(&edit_with_spool(
+            Some("Webitel-STAGING"),
+            Some("10.0.0.1"),
+            Some("5029"),
+            true,
+            Some("/var/spool"),
+        ))
+        .expect("valid");
+        let changed = ChangedFields {
+            disable: true,
+            ..Default::default()
+        };
+        let sets = update_columns(&schema, &changed, &parsed);
+        assert_eq!(
+            update_statement(&sets),
+            "UPDATE sensors SET disabled = ? WHERE id_sensor = ?"
+        );
+    }
+
+    #[test]
+    fn the_selected_columns_follow_the_schema() {
+        assert_eq!(
+            selected_columns(&SensorSchema::FULL),
+            vec!["id_sensor", "name", "host", "port", "disable", "local_spool"]
+        );
+        // No editable columns at all — only the id.
+        assert_eq!(selected_columns(&SensorSchema::EMPTY), vec!["id_sensor"]);
     }
 }

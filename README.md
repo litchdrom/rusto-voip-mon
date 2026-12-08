@@ -129,6 +129,21 @@ scp target\x86_64-unknown-linux-gnu\release\rusto-voip-mon user@server:/usr/loca
 ssh user@server sudo systemctl restart rusto-voip-mon
 ```
 
+### Run as a systemd service
+
+A ready-made unit file is in `deploy/rusto-voip-mon.service`, with the
+full install and update procedure in [`deploy/README.md`](deploy/README.md).
+
+```bash
+sudo install -m 0644 deploy/rusto-voip-mon.service /etc/systemd/system/rusto-voip-mon.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now rusto-voip-mon
+```
+
+It expects the binary and a `static/` directory in `/opt/rusto-voip-mon/`,
+the config in `/etc/rusto-voip-mon.env`, and reads the pcap spool
+read-only.
+
 The binary embeds its own build stamp — `--version` prints the commit it was
 built from, so a stale upload is obvious:
 
@@ -144,6 +159,16 @@ rusto-voip-mon 0.1.0 (commit <sha>, built <rfc3339>)
 | Runtime deps | The Linux host still needs `libssl3`, `ca-certificates`, and `zstd` (see the `runtime` stage in `Dockerfile`). The binary itself is self-contained. |
 | `templates/` | Baked into the binary by `askama` at compile time — no need to ship it. `askama`'s derive registers every `templates/*.html` as a build dependency, so editing one triggers a recompile on its own. No `cargo clean` needed. |
 | `static/` | **Read from disk at runtime** via `ServeDir::new("static")`, resolved relative to the process CWD. Keep a `static/` directory next to wherever you run the binary from. |
+
+### Schema differences
+
+The app reads VoIPmonitor's own tables, and their shape depends on the
+version that created them. Missing columns are handled at boot — the
+app probes the live schema and only names the columns that are really
+there (the termination-reason columns, the IP column shape, and the
+`sensors` table's editable columns). When a query still fails with
+`Unknown column`, the queries to inspect and restore the column are in
+[`docs/schema-fixes.md`](docs/schema-fixes.md).
 
 ### Run with Docker
 

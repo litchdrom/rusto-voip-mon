@@ -75,10 +75,18 @@
              placeholder="e.g. /var/spool/voipmonitor" maxlength="256">
     </label>
 
+    {% if has_disable %}
     <label class="checkbox-row">
       <input type="checkbox" name="disable" value="1" {% if disable %}checked{% endif %}>
       <span>disabled <em class="muted">(hides the sensor from the active lists in this app — it does NOT stop the probe from capturing; VoIPmonitor's own GUI flag behaves the same way)</em></span>
     </label>
+    {% else %}
+    <p class="muted small">
+      This VoIPmonitor install has no <code>disable</code> column in its
+      <code>sensors</code> table, so the flag is not editable here. The
+      upstream GUI has the same limitation on this schema.
+    </p>
+    {% endif %}
   </fieldset>
 
   {% if !extras.is_empty() %}

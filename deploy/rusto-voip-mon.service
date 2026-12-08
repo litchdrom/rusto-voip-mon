@@ -1,0 +1,67 @@
+[Unit]
+Description=rusto-voip-mon — VoIPmonitor CDR viewer
+Documentation=https://github.com/litchdrom/rusto-voip-mon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=rusto
+Group=rusto
+
+# The app serves /static from the *current working directory*, and the
+# pcap spool path comes from PCAP_DIR in the env file. Both live here.
+WorkingDirectory=/opt/rusto-voip-mon
+
+# The systemd way to pass the config. The app also reads a plain .env
+# from the working directory as a fallback — but the env file wins,
+# because dotenv never overrides an already-set variable.
+# The file must exist (no "-" prefix): a missing config should fail
+# fast here, not in a crash loop with a confusing error.
+EnvironmentFile=/etc/rusto-voip-mon.env
+
+ExecStart=/opt/rusto-voip-mon/rusto-voip-mon
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+# The pcap spool is read-only for this service. The "-" prefix means
+# "ignore if this path does not exist" — otherwise the unit would fail
+# to start on a host that keeps its spool somewhere else.
+ReadOnlyPaths=-/var/spool/voipmonitor
+
+# --- Hardening ---------------------------------------------------------------
+# The app only reads: a MySQL connection, the pcap spool, and its own
+# static assets. It writes nothing to disk.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Uncomment if the pcap spool is not world-readable — the service then
+# gets that group in addition to its own.
+# SupplementaryGroups=voipmonitor
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rusto-voip-mon
+
+[Install]
+WantedBy=multi-user.target

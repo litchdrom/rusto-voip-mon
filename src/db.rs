@@ -276,6 +276,106 @@ pub async fn detect_reason_schema(pool: &MySqlPool) -> ReasonSchema {
     schema
 }
 
+/// Which of the editable columns exist in the live `sensors` table.
+///
+/// The `sensors` table belongs to VoIPmonitor, and its shape depends
+/// on which version created it. The GUI's *Settings → Sensors* page
+/// writes a "Disabled" checkbox into a `disable` column — but an
+/// install whose table was created by an older sniffer may not have
+/// that column at all. A `SELECT` that names a missing column fails
+/// with "Unknown column 'disable' in 'field list'" and turns the whole
+/// sensor admin page into a 500.
+///
+/// We probe the live table once at boot and only ever name the
+/// columns that are really there. A column the app cannot find is
+/// simply not offered in the UI and not written — no DB surgery
+/// needed.
+///
+/// The column *name* is kept, not just a flag: a couple of VoIPmonitor
+/// builds call the flag `disabled` instead of `disable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorSchema {
+    pub name_col: Option<&'static str>,
+    pub host_col: Option<&'static str>,
+    pub port_col: Option<&'static str>,
+    pub disable_col: Option<&'static str>,
+    pub local_spool_col: Option<&'static str>,
+}
+
+impl SensorSchema {
+    /// Nothing but `id_sensor` — the shape of a table that carries
+    /// none of the columns the app edits.
+    pub const EMPTY: SensorSchema = SensorSchema {
+        name_col: None,
+        host_col: None,
+        port_col: None,
+        disable_col: None,
+        local_spool_col: None,
+    };
+
+    /// The full shape — every editable column present.
+    pub const FULL: SensorSchema = SensorSchema {
+        name_col: Some("name"),
+        host_col: Some("host"),
+        port_col: Some("port"),
+        disable_col: Some("disable"),
+        local_spool_col: Some("local_spool"),
+    };
+
+    /// True when the "Disabled" flag exists at all.
+    pub fn has_disable(&self) -> bool {
+        self.disable_col.is_some()
+    }
+}
+
+/// Probe the live `sensors` table for the columns the app edits.
+///
+/// Runs once at boot; the result is cached on `AppState`. A failure
+/// (no table, no privileges) degrades to [`SensorSchema::EMPTY`] —
+/// the list page then shows the sensor ids without the editable
+/// columns instead of failing.
+pub async fn detect_sensor_schema(pool: &MySqlPool) -> SensorSchema {
+    let Some(cols) = show_column_names(pool, "sensors").await else {
+        tracing::warn!(
+            "could not read the `sensors` table metadata — the sensor admin page \
+             will show the sensor ids only"
+        );
+        return SensorSchema::EMPTY;
+    };
+
+    let has = |name: &str| cols.iter().any(|c| c.eq_ignore_ascii_case(name));
+
+    let schema = SensorSchema {
+        name_col: has("name").then_some("name"),
+        host_col: has("host").then_some("host"),
+        port_col: has("port").then_some("port"),
+        // Two spellings in the wild: the GUI's "Disabled" checkbox
+        // lands in `disable`; some builds use `disabled`.
+        disable_col: if has("disable") {
+            Some("disable")
+        } else if has("disabled") {
+            Some("disabled")
+        } else {
+            None
+        },
+        local_spool_col: has("local_spool").then_some("local_spool"),
+    };
+
+    tracing::info!(
+        ?schema,
+        columns = cols.len(),
+        "sensor schema detected"
+    );
+    if !schema.has_disable() {
+        tracing::warn!(
+            "the live `sensors` table has no `disable` column — the sensor admin \
+             page will not offer the 'disabled' flag. That flag does not stop the \
+             probe from capturing anyway (it only hides the sensor in the GUI)."
+        );
+    }
+    schema
+}
+
 /// Read the column names of one table via `SHOW COLUMNS FROM`.
 ///
 /// `None` when the table does not exist or the DB user may not see

@@ -77,6 +77,9 @@ pub struct SensorFormTemplate {
     pub host: String,
     pub port: String,
     pub disable: bool,
+    /// False when the live `sensors` table has no "disabled" column —
+    /// the checkbox is then hidden instead of failing the save.
+    pub has_disable: bool,
     pub local_spool: String,
     /// Full row's `extras` map — only populated on edit, empty on
     /// new. Rendered as the "Advanced" key/value table.
@@ -192,11 +195,11 @@ pub async fn list(
     user: SessionUser,
 ) -> AppResult<Response> {
     require_admin(&user)?;
-    let backfilled = sensors::backfill_from_cdr(&state.pool).await?;
+    let backfilled = sensors::backfill_from_cdr(&state.pool, &state.sensor_schema).await?;
     if backfilled > 0 {
         tracing::info!(count = backfilled, "backfilled missing sensors from cdr");
     }
-    let sensors = sensors::list_all(&state.pool).await?;
+    let sensors = sensors::list_all(&state.pool, &state.sensor_schema).await?;
     let cdr_counts = count_cdrs_by_sensor(&state.pool).await?;
     let rows: Vec<SensorListRow> = sensors
         .into_iter()
@@ -231,6 +234,7 @@ pub async fn new_form(
         host: String::new(),
         port: String::new(),
         disable: false,
+        has_disable: state.sensor_schema.has_disable(),
         local_spool: String::new(),
         extras: Vec::new(),
         baseline: SensorBaseline::default(),
@@ -277,7 +281,7 @@ pub async fn create(
             .await?);
         }
     };
-    if let Err(e) = sensors::create(&state.pool, id_sensor, &parsed).await {
+    if let Err(e) = sensors::create(&state.pool, &state.sensor_schema, id_sensor, &parsed).await {
         let msg = match &e {
             AppError::Sqlx(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23000") => {
                 format!("id_sensor {id_sensor} already exists")
@@ -302,7 +306,7 @@ pub async fn edit_form(
     Path(id_sensor): Path<u32>,
 ) -> AppResult<Response> {
     require_admin(&user)?;
-    let sensor = sensors::get_by_id_sensor(&state.pool, id_sensor)
+    let sensor = sensors::get_by_id_sensor(&state.pool, &state.sensor_schema, id_sensor)
         .await?
         .ok_or(AppError::NotFound)?;
     let missing = missing_id_sensors(&state.pool).await?;
@@ -315,6 +319,7 @@ pub async fn edit_form(
         host: sensor.host.clone().unwrap_or_default(),
         port: sensor.port.map(|p| p.to_string()).unwrap_or_default(),
         disable: sensor.disable,
+        has_disable: state.sensor_schema.has_disable(),
         local_spool: sensor.local_spool.clone().unwrap_or_default(),
         // The values the form is rendered with. They travel back as
         // hidden fields so a save can tell what actually changed.
@@ -362,7 +367,7 @@ pub async fn update(
                 id_sensor,
                 "sensor edit submitted without a baseline; diffing against the current row"
             );
-            let current = sensors::get_by_id_sensor(&state.pool, id_sensor)
+            let current = sensors::get_by_id_sensor(&state.pool, &state.sensor_schema, id_sensor)
                 .await?
                 .ok_or(AppError::NotFound)?;
             SensorBaseline::from_sensor(&current)
@@ -374,7 +379,7 @@ pub async fn update(
         return Ok(Redirect::to(&state.config.base_path.join("/admin/sensors")).into_response());
     }
 
-    let affected = sensors::update(&state.pool, id_sensor, &parsed, &changed).await?;
+    let affected = sensors::update(&state.pool, &state.sensor_schema, id_sensor, &parsed, &changed).await?;
     if affected == 0 {
         return Err(AppError::NotFound);
     }
@@ -515,7 +520,7 @@ async fn render_form_with_error(
 ) -> AppResult<Response> {
     let missing = missing_id_sensors(&state.pool).await?;
     let (extras, db_baseline) = if mode == FormMode::Edit {
-        let row = sensors::get_by_id_sensor(&state.pool, id_sensor).await?;
+        let row = sensors::get_by_id_sensor(&state.pool, &state.sensor_schema, id_sensor).await?;
         (
             row.as_ref()
                 .map(|s| s.extras.clone().into_iter().collect())
@@ -538,6 +543,7 @@ async fn render_form_with_error(
         host: body.host.clone(),
         port: body.port.clone(),
         disable: body.disable.is_some(),
+        has_disable: state.sensor_schema.has_disable(),
         local_spool: body.local_spool.clone(),
         extras,
         baseline,
@@ -580,6 +586,7 @@ mod tests {
             host: "10.0.0.1".into(),
             port: "5029".into(),
             disable: false,
+            has_disable: true,
             local_spool: "/var/spool".into(),
             extras: Vec::new(),
             baseline,

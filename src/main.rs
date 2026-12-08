@@ -100,12 +100,19 @@ async fn main() -> anyhow::Result<()> {
     // branch the CDR SQL on what the live schema actually has.
     let reason_schema = db::detect_reason_schema(&pool).await;
 
+    // Detect which of the editable columns the live `sensors` table
+    // has. VoIPmonitor's own table shape depends on the version that
+    // created it — an install without a `disable` column would
+    // otherwise 500 the whole sensor admin page.
+    let sensor_schema = db::detect_sensor_schema(&pool).await;
+
     let state = AppState {
         config: config.clone(),
         pool,
         tokens: std::sync::Arc::new(crate::auth::token::TokenStore::new()),
         ip_shape: std::sync::Arc::new(ip_shape),
         reason_schema: std::sync::Arc::new(reason_schema),
+        sensor_schema: std::sync::Arc::new(sensor_schema),
     };
 
     let app = build_router(&config, state);
@@ -347,6 +354,7 @@ mod tests {
             tokens: std::sync::Arc::new(crate::auth::token::TokenStore::new()),
             ip_shape: std::sync::Arc::new(crate::db::IpColumnShape::LegacyInt),
             reason_schema: std::sync::Arc::new(crate::db::ReasonSchema::UNSUPPORTED),
+            sensor_schema: std::sync::Arc::new(crate::db::SensorSchema::FULL),
         }
     }
 
