@@ -14,6 +14,16 @@
 <p class="error-banner">{{ err }}</p>
 {% endif %}
 
+{% if !missing_columns.is_empty() %}
+<p class="info-banner">
+  This install's <code>sensors</code> table has no
+  {% for c in missing_columns %}<code>{{ c }}</code>{% if !loop.last %}, {% endif %}{% endfor %}
+  column — the matching fields are read-only here and are not saved.
+  The column can be added with the queries in
+  <code>docs/schema-fixes.md</code>.
+</p>
+{% endif %}
+
 <form method="post" action="{{ mode.action_path(id_sensor) }}" class="form-grid">
   {% if mode == FormMode::New %}
   {% else %}
@@ -53,6 +63,7 @@
     <label>
       <span>name</span>
       <input type="text" name="name" value="{{ name }}"
+             {% if !cols.name %}disabled{% endif %}
              placeholder="e.g. Webitel-PROD, London-edge-01"
              maxlength="256">
     </label>
@@ -60,32 +71,29 @@
     <label>
       <span>host <em class="muted">(IP or hostname)</em></span>
       <input type="text" name="host" value="{{ host }}"
+             {% if !cols.host %}disabled{% endif %}
              placeholder="e.g. 10.101.1.112" maxlength="255">
     </label>
 
     <label>
       <span>port <em class="muted">(default VoIPmonitor sensor port is 5029)</em></span>
       <input type="number" name="port" value="{{ port }}" min="0" max="65535"
+             {% if !cols.port %}disabled{% endif %}
              placeholder="5029">
     </label>
 
     <label>
       <span>local_spool <em class="muted">(path VoIPmonitor writes pcaps to)</em></span>
       <input type="text" name="local_spool" value="{{ local_spool }}"
+             {% if !cols.local_spool %}disabled{% endif %}
              placeholder="e.g. /var/spool/voipmonitor" maxlength="256">
     </label>
 
-    {% if has_disable %}
+    {% if cols.disable %}
     <label class="checkbox-row">
       <input type="checkbox" name="disable" value="1" {% if disable %}checked{% endif %}>
       <span>disabled <em class="muted">(hides the sensor from the active lists in this app — it does NOT stop the probe from capturing; VoIPmonitor's own GUI flag behaves the same way)</em></span>
     </label>
-    {% else %}
-    <p class="muted small">
-      This VoIPmonitor install has no <code>disable</code> column in its
-      <code>sensors</code> table, so the flag is not editable here. The
-      upstream GUI has the same limitation on this schema.
-    </p>
     {% endif %}
   </fieldset>
 

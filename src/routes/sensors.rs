@@ -32,6 +32,63 @@ use crate::{
     state::AppState,
 };
 
+/// Which of the editable columns the live `sensors` table has.
+///
+/// The form template uses this to mark a field read-only when the
+/// column does not exist in this install — a field the operator can
+/// type into but the app cannot save is worse than a disabled one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SensorColumns {
+    pub name: bool,
+    pub host: bool,
+    pub port: bool,
+    pub disable: bool,
+    pub local_spool: bool,
+}
+
+impl SensorColumns {
+    /// Every editable column present.
+    pub const FULL: SensorColumns = SensorColumns {
+        name: true,
+        host: true,
+        port: true,
+        disable: true,
+        local_spool: true,
+    };
+
+    pub fn from_schema(schema: &crate::db::SensorSchema) -> Self {
+        SensorColumns {
+            name: schema.name_col.is_some(),
+            host: schema.host_col.is_some(),
+            port: schema.port_col.is_some(),
+            disable: schema.has_disable(),
+            local_spool: schema.local_spool_col.is_some(),
+        }
+    }
+
+    /// The columns the live table does not have, by name — shown in
+    /// the form so the operator knows why a field is read-only.
+    pub fn missing(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.name {
+            out.push("name");
+        }
+        if !self.host {
+            out.push("host");
+        }
+        if !self.port {
+            out.push("port");
+        }
+        if !self.disable {
+            out.push("disable");
+        }
+        if !self.local_spool {
+            out.push("local_spool");
+        }
+        out
+    }
+}
+
 // --- Templates ---------------------------------------------------------------
 
 /// List view: every sensor, ordered by id_sensor, with a count of
@@ -77,9 +134,11 @@ pub struct SensorFormTemplate {
     pub host: String,
     pub port: String,
     pub disable: bool,
-    /// False when the live `sensors` table has no "disabled" column —
-    /// the checkbox is then hidden instead of failing the save.
-    pub has_disable: bool,
+    /// Which of the editable columns the live `sensors` table has.
+    /// A field whose column is missing is rendered read-only.
+    pub cols: SensorColumns,
+    /// The names of the columns the live table does not have.
+    pub missing_columns: Vec<&'static str>,
     pub local_spool: String,
     /// Full row's `extras` map — only populated on edit, empty on
     /// new. Rendered as the "Advanced" key/value table.
@@ -131,8 +190,14 @@ impl FormMode {
 pub struct SensorFormBody {
     #[serde(default)]
     pub id_sensor: Option<String>,
+    // Every field is optional: a column the live table does not have
+    // is rendered read-only, and a read-only input is not submitted at
+    // all — the form must still parse.
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub port: String,
     #[serde(default)]
     pub disable: Option<String>,
@@ -234,7 +299,8 @@ pub async fn new_form(
         host: String::new(),
         port: String::new(),
         disable: false,
-        has_disable: state.sensor_schema.has_disable(),
+        cols: SensorColumns::from_schema(&state.sensor_schema),
+        missing_columns: SensorColumns::from_schema(&state.sensor_schema).missing(),
         local_spool: String::new(),
         extras: Vec::new(),
         baseline: SensorBaseline::default(),
@@ -319,7 +385,8 @@ pub async fn edit_form(
         host: sensor.host.clone().unwrap_or_default(),
         port: sensor.port.map(|p| p.to_string()).unwrap_or_default(),
         disable: sensor.disable,
-        has_disable: state.sensor_schema.has_disable(),
+        cols: SensorColumns::from_schema(&state.sensor_schema),
+        missing_columns: SensorColumns::from_schema(&state.sensor_schema).missing(),
         local_spool: sensor.local_spool.clone().unwrap_or_default(),
         // The values the form is rendered with. They travel back as
         // hidden fields so a save can tell what actually changed.
@@ -543,7 +610,8 @@ async fn render_form_with_error(
         host: body.host.clone(),
         port: body.port.clone(),
         disable: body.disable.is_some(),
-        has_disable: state.sensor_schema.has_disable(),
+        cols: SensorColumns::from_schema(&state.sensor_schema),
+        missing_columns: SensorColumns::from_schema(&state.sensor_schema).missing(),
         local_spool: body.local_spool.clone(),
         extras,
         baseline,
@@ -577,6 +645,14 @@ mod tests {
     }
 
     fn form(mode: FormMode, baseline: SensorBaseline) -> SensorFormTemplate {
+        form_with_cols(mode, baseline, SensorColumns::FULL)
+    }
+
+    fn form_with_cols(
+        mode: FormMode,
+        baseline: SensorBaseline,
+        cols: SensorColumns,
+    ) -> SensorFormTemplate {
         SensorFormTemplate {
             base_path: String::new(),
             user: None,
@@ -586,13 +662,22 @@ mod tests {
             host: "10.0.0.1".into(),
             port: "5029".into(),
             disable: false,
-            has_disable: true,
+            missing_columns: cols.missing(),
+            cols,
             local_spool: "/var/spool".into(),
             extras: Vec::new(),
             baseline,
             error: None,
             missing_id_sensors: Vec::new(),
         }
+    }
+
+    /// The `<input …>` tag for one named field.
+    fn input_tag(html: &str, name: &str) -> String {
+        let needle = format!("name=\"{name}\"");
+        let start = html.find(&needle).unwrap_or_else(|| panic!("no {name} input"));
+        let end = html[start..].find('>').map(|i| start + i).unwrap_or(html.len());
+        html[start..end].to_string()
     }
 
     #[test]
@@ -632,5 +717,57 @@ mod tests {
             .render()
             .expect("template renders");
         assert!(html.contains("does NOT stop the probe from capturing"));
+    }
+
+    #[test]
+    fn a_column_the_table_lacks_is_rendered_read_only() {
+        // An install whose `sensors` table has no `disable` and no
+        // `local_spool` column.
+        let cols = SensorColumns {
+            name: true,
+            host: true,
+            port: true,
+            disable: false,
+            local_spool: false,
+        };
+        let html = form_with_cols(FormMode::Edit, baseline(), cols)
+            .render()
+            .expect("template renders");
+
+        // The field is there, but not editable — a read-only input is
+        // not submitted, so the app never tries to write a column that
+        // does not exist.
+        assert!(input_tag(&html, "local_spool").contains("disabled"));
+        // The columns that do exist stay editable.
+        assert!(!input_tag(&html, "name").contains("disabled"));
+        assert!(!input_tag(&html, "host").contains("disabled"));
+        assert!(!input_tag(&html, "port").contains("disabled"));
+        // The flag has no column at all → no checkbox, and the form
+        // says which columns are missing.
+        assert!(!html.contains(r#"name="disable""#));
+        assert!(html.contains("read-only here"));
+        assert!(html.contains("local_spool"));
+    }
+
+    #[test]
+    fn a_complete_schema_needs_no_note() {
+        let html = form(FormMode::Edit, baseline())
+            .render()
+            .expect("template renders");
+        assert!(!html.contains("read-only here"));
+        assert!(html.contains(r#"name="disable""#));
+    }
+
+    #[test]
+    fn the_missing_column_list_is_derived_from_the_schema() {
+        let cols = SensorColumns {
+            name: true,
+            host: true,
+            port: true,
+            disable: false,
+            local_spool: false,
+        };
+        assert_eq!(cols.missing(), vec!["disable", "local_spool"]);
+        assert!(SensorColumns::FULL.missing().is_empty());
     }
 }

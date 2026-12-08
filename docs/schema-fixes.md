@@ -21,6 +21,35 @@ Unknown column 'disable' in 'field list'   (MySQL error 1054)
 | `disable` | the GUI's "Disabled" checkbox |
 | `local_spool` | the local pcap spool path |
 
+### A real example — an install without `disable` / `local_spool`
+
+```
+mysql> SHOW COLUMNS FROM voipmonitor.sensors;
++------------------+--------------+------+-----+---------+-------+
+| Field            | Type         | Null | Key | Default | Extra |
++------------------+--------------+------+-----+---------+-------+
+| id_sensor        | int unsigned | NO   | PRI | NULL    |       |
+| name             | varchar(256) | YES  |     | NULL    |       |
+| host             | varchar(255) | YES  |     | NULL    |       |
+| port             | int          | YES  |     | NULL    |       |
+| timezone_name    | varchar(64)  | YES  |     | NULL    |       |
+| timezone_offset  | int          | YES  |     | NULL    |       |
+| timezone_save_at | datetime     | YES  |     | NULL    |       |
++------------------+--------------+------+-----+---------+-------+
+```
+
+Two things worth noting about this shape:
+
+* `id_sensor` is the **primary key** here (not an `id` column plus a
+  unique `id_sensor`) — so the app's backfill from `cdr` uses
+  `INSERT IGNORE` and duplicate ids are skipped, and creating a
+  sensor with an existing id is reported as "id_sensor N already
+  exists".
+* `port` is a signed `int` — the app reads and writes it as such.
+
+The three `timezone_*` columns are shown read-only in the form's
+"Advanced" section.
+
 ### 1. Look at what is really there
 
 ```sql
@@ -35,9 +64,9 @@ table, together with the definition to use for them:
 ```sql
 SELECT c.col, c.def
   FROM (
-        SELECT 'name'        AS col, 'VARCHAR(255) DEFAULT NULL'      AS def
+        SELECT 'name'        AS col, 'VARCHAR(256) DEFAULT NULL'      AS def
   UNION ALL SELECT 'host',        'VARCHAR(255) DEFAULT NULL'
-  UNION ALL SELECT 'port',        'INT UNSIGNED DEFAULT NULL'
+  UNION ALL SELECT 'port',        'INT DEFAULT NULL'
   UNION ALL SELECT 'disable',     'TINYINT(1) NOT NULL DEFAULT 0'
   UNION ALL SELECT 'local_spool', 'VARCHAR(255) DEFAULT NULL'
        ) c
@@ -55,9 +84,9 @@ of the columns is already there:
 
 ```sql
 ALTER TABLE voipmonitor.sensors ADD COLUMN `disable` TINYINT(1) NOT NULL DEFAULT 0;
-ALTER TABLE voipmonitor.sensors ADD COLUMN `name` VARCHAR(255) DEFAULT NULL;
+ALTER TABLE voipmonitor.sensors ADD COLUMN `name` VARCHAR(256) DEFAULT NULL;
 ALTER TABLE voipmonitor.sensors ADD COLUMN `host` VARCHAR(255) DEFAULT NULL;
-ALTER TABLE voipmonitor.sensors ADD COLUMN `port` INT UNSIGNED DEFAULT NULL;
+ALTER TABLE voipmonitor.sensors ADD COLUMN `port` INT DEFAULT NULL;
 ALTER TABLE voipmonitor.sensors ADD COLUMN `local_spool` VARCHAR(255) DEFAULT NULL;
 ```
 
@@ -68,11 +97,13 @@ Run only the ones the step-2 query reported as missing.
 * **The app no longer needs the ALTER.** Since the `662278b` build the
   app probes the live `sensors` table at boot and only ever names the
   columns that are really there. A table without `disable` gets a
-  working admin page — the flag is simply not offered. The boot log
-  says which shape it found:
+  working admin page — the flag is simply not offered, and a field
+  whose column is missing is rendered read-only (so nothing is typed
+  into a field that cannot be saved). The boot log says which shape it
+  found:
 
   ```
-  sensor schema detected schema=SensorSchema { name_col: Some("name"), host_col: Some("host"), port_col: Some("port"), disable_col: None, local_spool_col: Some("local_spool") }
+  sensor schema detected schema=SensorSchema { name_col: Some("name"), host_col: Some("host"), port_col: Some("port"), disable_col: None, local_spool_col: None }
   ```
 
 * **A manual `ALTER` can fight the upstream GUI.** VoIPmonitor tracks
