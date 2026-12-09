@@ -33,7 +33,7 @@ use crate::cdr::rtp_pcap::RtpPacket;
 
 /// Sample rate for G.711 in RTP. Both µ-law and A-law are defined as
 /// 8 kHz (the RTP clock rate for PT 0 / PT 8).
-const G711_SAMPLE_RATE: u32 = 8000;
+pub const G711_SAMPLE_RATE: u32 = 8000;
 
 /// RTP payload type for PCMU (G.711 µ-law).
 pub const PT_PCMU: u8 = 0;
@@ -138,6 +138,44 @@ pub fn write_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
+/// Wrap two PCM sample streams in one stereo RIFF/WAVE container.
+///
+/// Left channel = leg A, right channel = leg B — the natural way to
+/// keep a call's two sides apart while listening to them together.
+/// The shorter stream is padded with silence, so a leg that stopped
+/// early simply falls silent in its channel.
+pub fn write_wav_stereo(left: &[i16], right: &[i16], sample_rate: u32) -> Vec<u8> {
+    let frames = left.len().max(right.len());
+    let data_len = (frames * 4) as u32; // 2 channels * 2 bytes
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes()); // file size - 8
+    out.extend_from_slice(b"WAVE");
+
+    // "fmt " chunk — PCM, stereo, 16-bit.
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // format 1 = PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // channels = stereo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes()); // byte rate
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+
+    // "data" chunk — interleaved L,R.
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        let l = left.get(i).copied().unwrap_or(0);
+        let r = right.get(i).copied().unwrap_or(0);
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+
+    out
+}
+
 /// Decode the RTP packets of one leg into a WAV file.
 ///
 /// `packets` should already be filtered to the leg's direction; this
@@ -168,6 +206,22 @@ pub fn encode_wav_from_rtp(
     payload_type: u8,
     base_secs: f64,
 ) -> Option<Vec<u8>> {
+    let samples = encode_samples_from_rtp(packets, payload_type, base_secs)?;
+    Some(write_wav(&samples, G711_SAMPLE_RATE))
+}
+
+/// Decode the RTP packets of one leg into raw PCM samples.
+///
+/// The sample-level twin of [`encode_wav_from_rtp`] — same rules,
+/// but without the container, so two legs can be rendered into one
+/// stereo file (A left, B right).
+///
+/// See [`encode_wav_from_rtp`] for what the placement rules mean.
+pub fn encode_samples_from_rtp(
+    packets: &[RtpPacket],
+    payload_type: u8,
+    base_secs: f64,
+) -> Option<Vec<i16>> {
     if !is_wav_capable(payload_type) {
         return None;
     }
@@ -240,7 +294,7 @@ pub fn encode_wav_from_rtp(
     if samples.is_empty() {
         return None;
     }
-    Some(write_wav(&samples, G711_SAMPLE_RATE))
+    Some(samples)
 }
 
 #[cfg(test)]
@@ -354,6 +408,64 @@ mod tests {
         assert_eq!(&wav[44..46], &[0x02, 0x01]);
         // -2 -> FE FF
         assert_eq!(&wav[46..48], &[0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn stereo_wav_header_describes_two_channels() {
+        let wav = write_wav_stereo(&[0, 1], &[-1], G711_SAMPLE_RATE);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        // PCM
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        // stereo
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(wav[24..28].try_into().unwrap()),
+            G711_SAMPLE_RATE
+        );
+        // byte rate = rate * channels * bytes_per_sample
+        assert_eq!(
+            u32::from_le_bytes(wav[28..32].try_into().unwrap()),
+            G711_SAMPLE_RATE * 4
+        );
+        // block align = channels * bytes_per_sample
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        // 2 frames * 2 channels * 2 bytes
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 8);
+        assert_eq!(wav.len(), 44 + 8);
+    }
+
+    #[test]
+    fn stereo_wav_interleaves_and_pads_the_shorter_side() {
+        // Three frames on the left, one on the right — the right
+        // channel falls silent for the last two frames.
+        let wav = write_wav_stereo(&[1, 2, 3], &[4], G711_SAMPLE_RATE);
+        assert_eq!(i16::from_le_bytes(wav[44..46].try_into().unwrap()), 1);
+        assert_eq!(i16::from_le_bytes(wav[46..48].try_into().unwrap()), 4);
+        assert_eq!(i16::from_le_bytes(wav[48..50].try_into().unwrap()), 2);
+        assert_eq!(i16::from_le_bytes(wav[50..52].try_into().unwrap()), 0);
+        assert_eq!(i16::from_le_bytes(wav[52..54].try_into().unwrap()), 3);
+        assert_eq!(i16::from_le_bytes(wav[54..56].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn the_sample_encoder_matches_the_wav_encoder() {
+        // Same packets, same placement — the WAV is just the samples
+        // with a 44-byte header in front.
+        let packets = vec![
+            pkt_at(0, 1, 0.0, vec![0xFF; 160]),
+            pkt_at(0, 2, 0.02, vec![0xFF; 160]),
+        ];
+        let samples = encode_samples_from_rtp(&packets, 0, 0.0).expect("samples");
+        let wav = encode_wav_from_rtp(&packets, 0, 0.0).expect("wav");
+        assert_eq!(wav.len(), 44 + samples.len() * 2);
+        let mut raw = Vec::with_capacity(samples.len() * 2);
+        for s in &samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(&wav[44..], raw.as_slice());
     }
 
     #[test]

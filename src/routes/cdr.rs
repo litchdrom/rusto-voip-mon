@@ -1199,9 +1199,18 @@ pub async fn cdr_audio_wav(
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> AppResult<Response> {
     let leg = params.get("leg").map(|s| s.as_str()).unwrap_or("a");
-    if leg != "a" && leg != "b" {
-        return Err(AppError::BadRequest("leg must be 'a' or 'b'".to_string()));
+    if leg != "a" && leg != "b" && leg != "both" {
+        return Err(AppError::BadRequest(
+            "leg must be 'a', 'b' or 'both'".to_string(),
+        ));
     }
+    // `?download=1` turns the response into a file download instead of
+    // an inline stream. The "Save as…" button in the media panel points
+    // here.
+    let download = params
+        .get("download")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let row = sqlx::query_as::<_, cdr::CdrRow>(
         &format!(
@@ -1219,19 +1228,9 @@ pub async fn cdr_audio_wav(
         return Err(AppError::NotFound);
     };
 
-    // The leg's RTP source address (who sent the media in this
-    // direction) and its payload type.
-    let (leg_src, leg_pt) = if leg == "a" {
-        (row.a_saddr, row.a_payload)
-    } else {
-        (row.b_saddr, row.b_payload)
-    };
-
     // VoIPmonitor records the payload type it saw. When it is missing
     // we still try: the RTP header carries the payload type too, so
     // the decoder can sniff PT 0 / PT 8 from the packets themselves.
-    let wanted_pt = leg_pt.map(|p| p as u8);
-
     let pcap_bytes = match crate::routes::pcap::build_pcap_bytes(&state, id).await {
         Ok(b) => b,
         Err(e) => {
@@ -1259,6 +1258,8 @@ pub async fn cdr_audio_wav(
         0.0
     };
 
+    // Render one leg's PCM samples.
+    //
     // Direction filter: packets whose source is this leg's RTP
     // sender. When the leg's address is unknown we cannot split the
     // streams, so we take every G.711 packet instead of nothing —
@@ -1269,61 +1270,106 @@ pub async fn cdr_audio_wav(
     // textual forms instead — the same trick the RTP chart's
     // direction split uses, so both endpoints split the legs the
     // same way.
-    let leg_src_str = leg_src.map(|ip| ip.to_dotted_decimal());
-    let leg_packets: Vec<cdr::rtp_pcap::RtpPacket> = match &leg_src_str {
-        Some(src) => packets
-            .into_iter()
-            .filter(|p| p.src_ip.to_string() == *src)
-            .collect(),
-        None => packets,
-    };
+    fn render_leg(
+        packets: &[cdr::rtp_pcap::RtpPacket],
+        leg_src: Option<cdr::ip::IpAddr>,
+        wanted_pt: Option<i32>,
+        call_base_secs: f64,
+    ) -> Option<Vec<i16>> {
+        let leg_src_str = leg_src.map(|ip| ip.to_dotted_decimal());
+        let leg_packets: Vec<cdr::rtp_pcap::RtpPacket> = match &leg_src_str {
+            Some(src) => packets
+                .iter()
+                .filter(|p| p.src_ip.to_string() == *src)
+                .cloned()
+                .collect(),
+            None => packets.to_vec(),
+        };
 
-    // If VoIPmonitor told us the payload type, use it. Otherwise
-    // sniff: whichever of PT 0 / PT 8 actually carries the most
-    // media wins.
-    let payload_type = match wanted_pt {
-        Some(pt) if cdr::wav::is_wav_capable(pt) => pt,
-        Some(_) => {
-            // VoIPmonitor recorded a codec we can't decode.
-            return Err(AppError::NotFound);
-        }
-        None => {
-            let mut pcmu = 0usize;
-            let mut pcma = 0usize;
-            for p in &leg_packets {
-                match p.payload_type {
-                    cdr::wav::PT_PCMU => pcmu += p.payload.len(),
-                    cdr::wav::PT_PCMA => pcma += p.payload.len(),
-                    _ => {}
+        // If VoIPmonitor told us the payload type, use it. Otherwise
+        // sniff: whichever of PT 0 / PT 8 actually carries the most
+        // media wins.
+        let payload_type = match wanted_pt {
+            Some(pt) if cdr::wav::is_wav_capable(pt as u8) => pt as u8,
+            Some(_) => {
+                // VoIPmonitor recorded a codec we can't decode.
+                return None;
+            }
+            None => {
+                let mut pcmu = 0usize;
+                let mut pcma = 0usize;
+                for p in &leg_packets {
+                    match p.payload_type {
+                        cdr::wav::PT_PCMU => pcmu += p.payload.len(),
+                        cdr::wav::PT_PCMA => pcma += p.payload.len(),
+                        _ => {}
+                    }
+                }
+                if pcmu == 0 && pcma == 0 {
+                    return None;
+                }
+                if pcmu >= pcma {
+                    cdr::wav::PT_PCMU
+                } else {
+                    cdr::wav::PT_PCMA
                 }
             }
-            if pcmu == 0 && pcma == 0 {
+        };
+
+        cdr::wav::encode_samples_from_rtp(&leg_packets, payload_type, call_base_secs)
+    }
+
+    let (body, filename) = match leg {
+        "a" => {
+            let samples = render_leg(&packets, row.a_saddr, row.a_payload, call_base_secs)
+                .ok_or(AppError::NotFound)?;
+            (
+                cdr::wav::write_wav(&samples, cdr::wav::G711_SAMPLE_RATE),
+                format!("cdr-{id}-leg-a.wav"),
+            )
+        }
+        "b" => {
+            let samples = render_leg(&packets, row.b_saddr, row.b_payload, call_base_secs)
+                .ok_or(AppError::NotFound)?;
+            (
+                cdr::wav::write_wav(&samples, cdr::wav::G711_SAMPLE_RATE),
+                format!("cdr-{id}-leg-b.wav"),
+            )
+        }
+        // Both legs in one stereo file: A in the left channel, B in
+        // the right. A leg with no decodable media is silent in its
+        // channel rather than missing from the file.
+        _ => {
+            let a = render_leg(&packets, row.a_saddr, row.a_payload, call_base_secs);
+            let b = render_leg(&packets, row.b_saddr, row.b_payload, call_base_secs);
+            if a.is_none() && b.is_none() {
                 return Err(AppError::NotFound);
             }
-            if pcmu >= pcma {
-                cdr::wav::PT_PCMU
-            } else {
-                cdr::wav::PT_PCMA
-            }
+            let empty: Vec<i16> = Vec::new();
+            (
+                cdr::wav::write_wav_stereo(
+                    a.as_ref().unwrap_or(&empty),
+                    b.as_ref().unwrap_or(&empty),
+                    cdr::wav::G711_SAMPLE_RATE,
+                ),
+                format!("cdr-{id}-both-legs.wav"),
+            )
         }
     };
 
-    let Some(wav) = cdr::wav::encode_wav_from_rtp(&leg_packets, payload_type, call_base_secs) else {
-        return Err(AppError::NotFound);
-    };
-
-    let filename = format!("cdr-{id}-leg-{leg}.wav");
+    let disposition = if download { "attachment" } else { "inline" };
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, "audio/wav")
         .header(
             axum::http::header::CONTENT_DISPOSITION,
             // "inline" so the browser plays it in the <audio> element
-            // instead of downloading it.
-            format!("inline; filename=\"{filename}\""),
+            // instead of downloading it; "attachment" for the
+            // "Save as…" buttons.
+            format!("{disposition}; filename=\"{filename}\""),
         )
         .header(axum::http::header::CACHE_CONTROL, "no-store")
-        .body(Body::from(wav))
+        .body(Body::from(body))
         .map_err(|e| AppError::Internal(format!("response build: {e}")))?)
 }
 
@@ -2256,6 +2302,68 @@ const MEDIA_TIMELINE_JS: &str = r##"
   let timeline = { aStart: 0, bStart: 0, aEnd: 0, bEnd: 0, duration: 0 };
   let rafId = null;
 
+  // ---- Web Audio: one clock for both legs ---------------------------
+  //
+  // Two <audio> elements are two independent media clocks and two
+  // independent download streams: they start a few tens of
+  // milliseconds apart and then drift, which is exactly the
+  // "jitter" you hear when both legs play at once. Decoding both legs
+  // into AudioBuffers and starting them at the SAME AudioContext
+  // timestamp locks them together — one clock, no drift, and nothing
+  // to re-buffer mid-call.
+  let audioCtx = null;
+  const buffers = { a: null, b: null };
+  const bufferPromises = { a: null, b: null };
+  let sources = [];
+  let usingWebAudio = false;
+  let playStartCtxTime = 0;  // ctx.currentTime when playback started
+  let playEndCtxTime = 0;    // ctx.currentTime when the last buffer ends
+  let playLegs = [];         // the legs that are playing
+  let playBusy = false;      // a load/play is in flight
+
+  function audioContext() {
+    if (audioCtx) return audioCtx;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try {
+      audioCtx = new Ctx();
+    } catch (e) {
+      audioCtx = null;
+    }
+    return audioCtx;
+  }
+
+  // Fetch + decode one leg's WAV. Cached: the spectrogram and the
+  // player need the same samples, and the in-flight promise is shared
+  // so a play click during the spectrogram load does not start a
+  // second download of the same file.
+  function legBuffer(leg) {
+    if (buffers[leg]) return Promise.resolve(buffers[leg]);
+    if (bufferPromises[leg]) return bufferPromises[leg];
+    bufferPromises[leg] = (async function() {
+      const url = basePath + '/cdr/' + cdrId + '/audio.wav?leg=' + leg;
+      let raw = null;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        raw = await res.arrayBuffer();
+      } catch (e) {
+        return null;
+      }
+      const ctx = audioContext();
+      if (!ctx) return null;
+      let audio = null;
+      try {
+        audio = await ctx.decodeAudioData(raw);
+      } catch (e) {
+        return null;
+      }
+      buffers[leg] = audio;
+      return audio;
+    })();
+    return bufferPromises[leg];
+  }
+
   function audioFor(leg) {
     return document.querySelector('.rtp-audio audio[src*="leg=' + leg + '"]');
   }
@@ -2467,23 +2575,7 @@ const MEDIA_TIMELINE_JS: &str = r##"
   }
 
   async function loadSpectrogram(leg) {
-    const url = basePath + '/cdr/' + cdrId + '/audio.wav?leg=' + leg;
-    let audio = null;
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const buf = await res.arrayBuffer();
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return null;
-      const actx = new Ctx();
-      try {
-        audio = await actx.decodeAudioData(buf);
-      } finally {
-        actx.close();
-      }
-    } catch (e) {
-      return null;
-    }
+    const audio = await legBuffer(leg);
     if (!audio) return null;
     const img = buildSpectrogram(audio, 1000, 160);
     if (!img) return null;
@@ -2621,6 +2713,13 @@ const MEDIA_TIMELINE_JS: &str = r##"
     return null;
   }
 
+  // "A+B legs" when both play, "A leg" for one.
+  function playLegsLabel() {
+    if (playLegs.length > 1) return 'A+B legs';
+    if (playLegs.length === 1) return playLegs[0].toUpperCase() + ' leg';
+    return '';
+  }
+
   // One animation loop at most: `rafId` is cleared at the top of
   // `tick()` and re-armed only while something is actually playing,
   // so the page never keeps a requestAnimationFrame alive for nothing.
@@ -2630,6 +2729,23 @@ const MEDIA_TIMELINE_JS: &str = r##"
 
   function tick() {
     rafId = null;
+    // The Web Audio path: the position comes from the audio clock
+    // itself, so the marker on the timeline is the sample you are
+    // hearing — not an estimate from a media element.
+    if (usingWebAudio && audioCtx) {
+      const now = audioCtx.currentTime;
+      if (now >= playEndCtxTime) {
+        finishPlayback();
+        return;
+      }
+      playheadSec = Math.max(0, now - playStartCtxTime);
+      if (posLabel) {
+        posLabel.textContent = fmtSec(playheadSec) + ' · ' + playLegsLabel();
+      }
+      redraw();
+      scheduleTick();
+      return;
+    }
     const act = activeLeg();
     if (act) {
       // Both legs' WAVs start at the call's time zero, so the
@@ -2652,10 +2768,81 @@ const MEDIA_TIMELINE_JS: &str = r##"
     }
   }
 
+  // The stream reached its end on its own: park the marker at the end
+  // and release the audio context's sources.
+  function finishPlayback() {
+    playheadSec = Math.max(0, playEndCtxTime - playStartCtxTime);
+    const label = playLegsLabel();
+    stopWebAudio();
+    if (posLabel) {
+      posLabel.textContent = fmtSec(playheadSec) + (label ? ' · ' + label : '');
+    }
+    if (playBtn) {
+      playBtn.textContent = '▶ Play all streams';
+      playBtn.classList.remove('playing');
+    }
+    redraw();
+  }
+
+  function stopWebAudio() {
+    for (let i = 0; i < sources.length; i++) {
+      try { sources[i].stop(); } catch (e) {}
+      try { sources[i].disconnect(); } catch (e) {}
+    }
+    sources = [];
+    usingWebAudio = false;
+    playLegs = [];
+    // Park the audio context — an idle one still wakes the CPU for
+    // its output device.
+    if (audioCtx && audioCtx.state === 'running') {
+      try { audioCtx.suspend(); } catch (e) {}
+    }
+  }
+
+  // Start both legs on one audio clock. Returns false when the Web
+  // Audio API is unavailable or nothing could be decoded — the caller
+  // then falls back to the plain <audio> elements.
+  async function startWebAudio() {
+    const ctx = audioContext();
+    if (!ctx) return false;
+    // The resume has to happen inside the click's gesture, so it is
+    // called before the first await below.
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (e) { return false; }
+    }
+    const ls = legs();
+    const ready = [];
+    for (let i = 0; i < ls.length; i++) {
+      const buf = await legBuffer(ls[i].leg);
+      if (buf) ready.push({ leg: ls[i].leg, buffer: buf });
+    }
+    if (!ready.length) return false;
+    // Both legs start at the SAME audio-clock timestamp. That single
+    // number is what removes the drift between them.
+    const t0 = ctx.currentTime + 0.06;
+    let end = t0;
+    for (let i = 0; i < ready.length; i++) {
+      const src = ctx.createBufferSource();
+      src.buffer = ready[i].buffer;
+      src.connect(ctx.destination);
+      src.start(t0);
+      sources.push(src);
+      end = Math.max(end, t0 + ready[i].buffer.duration);
+    }
+    playStartCtxTime = t0;
+    playEndCtxTime = end;
+    playLegs = ready.map(function(r) { return r.leg; });
+    usingWebAudio = true;
+    return true;
+  }
+
   function stopAll(resetTime) {
+    if (usingWebAudio) stopWebAudio();
     legs().forEach(function(l) {
       l.el.pause();
-      if (resetTime) l.el.currentTime = 0;
+      if (resetTime) {
+        try { l.el.currentTime = 0; } catch (e) {}
+      }
     });
     playheadSec = null;
     if (rafId !== null) {
@@ -2666,17 +2853,42 @@ const MEDIA_TIMELINE_JS: &str = r##"
     if (playBtn) {
       playBtn.textContent = '▶ Play all streams';
       playBtn.classList.remove('playing');
+      playBtn.disabled = false;
     }
     redraw();
   }
 
-  function togglePlayAll() {
+  async function togglePlayAll() {
+    if (playBusy) return;
     const ls = legs();
     if (!ls.length) return;
-    if (activeLeg()) {
+    if (usingWebAudio || activeLeg()) {
       stopAll(true);
       return;
     }
+    playBusy = true;
+    if (playBtn) {
+      playBtn.disabled = true;
+      playBtn.textContent = '⏳ Loading audio…';
+    }
+    let started = false;
+    try {
+      started = await startWebAudio();
+    } catch (e) {
+      started = false;
+    }
+    playBusy = false;
+    if (playBtn) playBtn.disabled = false;
+    if (started) {
+      if (playBtn) {
+        playBtn.textContent = '■ Stop all streams';
+        playBtn.classList.add('playing');
+      }
+      scheduleTick();
+      return;
+    }
+    // Fallback for a browser without the Web Audio API: the two
+    // <audio> elements. Slightly less tight, but it plays.
     ls.forEach(function(l) {
       try { l.el.currentTime = 0; } catch (e) {}
       const p = l.el.play();
@@ -2721,6 +2933,120 @@ const MEDIA_TIMELINE_JS: &str = r##"
       l.el.addEventListener('timeupdate', scheduleTick);
     });
   }
+
+  // ---- expand / quality panel --------------------------------------
+  // The "Expand" button gives the chart more room and reveals a
+  // compact per-leg quality breakdown (MOS, jitter, loss, delay) —
+  // the numbers the RTP statistics table lists, drawn so the two legs
+  // can be compared at a glance.
+  const expandBtn = document.getElementById('media-expand');
+  const chartContainer = document.getElementById('rtp-chart-container');
+  const qualityPanel = document.getElementById('quality-panel');
+  const qualityCanvas = document.getElementById('quality-chart');
+
+  function qualityData() {
+    const raw = document.getElementById('rtp-quality');
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw.textContent);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function drawQualityChart() {
+    if (!qualityCanvas) return;
+    const data = qualityData();
+    if (!data) return;
+    const ctx = qualityCanvas.getContext('2d');
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = qualityCanvas.clientWidth || 640;
+    const h = qualityCanvas.clientHeight || 260;
+    qualityCanvas.width = Math.round(w * dpr);
+    qualityCanvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const metrics = [
+      { key: 'mos', label: 'MOS LQO', unit: '', max: 5, fmt: function(v) { return v.toFixed(1); } },
+      { key: 'jitter', label: 'Avg interarrival', unit: ' ms', fmt: function(v) { return v.toFixed(1); } },
+      { key: 'rtcp_jitter', label: 'RTCP max jitter', unit: ' ms', fmt: function(v) { return v.toFixed(0); } },
+      { key: 'loss', label: 'Loss', unit: ' %', fmt: function(v) { return (v * 100).toFixed(1); } },
+      { key: 'delay', label: 'Avg one-way delay', unit: ' ms', fmt: function(v) { return v.toFixed(0); } }
+    ];
+    const labelW = 132;
+    const valueW = 62;
+    const barW = Math.max(40, w - labelW - valueW);
+    const legendH = 18;
+    const rowH = Math.max(38, Math.floor((h - legendH) / metrics.length));
+
+    // Legend: which colour is which leg.
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#60a5fa';
+    ctx.fillRect(4, 4, 10, 10);
+    ctx.fillStyle = '#e6e9ef';
+    ctx.fillText('A leg', 20, 9);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(74, 4, 10, 10);
+    ctx.fillStyle = '#e6e9ef';
+    ctx.fillText('B leg', 90, 9);
+
+    metrics.forEach(function(m, i) {
+      const a = data.a ? data.a[m.key] : null;
+      const b = data.b ? data.b[m.key] : null;
+      const top = legendH + i * rowH;
+      ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#9aa3b2';
+      ctx.fillText(m.label, 4, top + 12);
+
+      // Each metric gets its own scale, so a 300 ms delay does not
+      // flatten a 0.4 ms jitter bar into nothing.
+      const peak = m.max || Math.max(a || 0, b || 0, 0.0001);
+      const rows = [
+        { v: a, color: '#60a5fa', y: top + 2 },
+        { v: b, color: '#fbbf24', y: top + 18 }
+      ];
+      rows.forEach(function(r) {
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fillRect(labelW, r.y, barW, 13);
+        if (r.v === null || r.v === undefined) {
+          ctx.fillStyle = '#5b6472';
+          ctx.fillText('—', labelW + 5, r.y + 7);
+          return;
+        }
+        const frac = Math.max(0, Math.min(1, r.v / peak));
+        ctx.fillStyle = r.color;
+        ctx.fillRect(labelW, r.y, Math.max(2, barW * frac), 13);
+        ctx.fillStyle = '#e6e9ef';
+        ctx.fillText(m.fmt(r.v) + (m.unit || ''), labelW + barW + 6, r.y + 7);
+      });
+      // The scale's top value, so a bar's length means something.
+      ctx.fillStyle = '#5b6472';
+      ctx.fillText(m.max ? String(m.max) : peak.toFixed(peak < 10 ? 1 : 0), labelW + barW - 18, top + 12);
+    });
+  }
+
+  function toggleExpand() {
+    if (!chartContainer) return;
+    const expanded = chartContainer.classList.toggle('expanded');
+    if (qualityPanel) qualityPanel.hidden = !expanded;
+    if (expandBtn) {
+      expandBtn.textContent = expanded ? '⤡ Collapse' : '⤢ Expand';
+      expandBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    }
+    if (expanded) drawQualityChart();
+    // The canvas has to be re-measured after the container changed.
+    if (chart && typeof chart.resize === 'function') chart.resize();
+    redraw();
+  }
+
+  if (expandBtn) expandBtn.addEventListener('click', toggleExpand);
+  window.addEventListener('resize', function() {
+    if (qualityPanel && !qualityPanel.hidden) drawQualityChart();
+  });
 
   wirePlayback();
 
@@ -2875,6 +3201,32 @@ const MEDIA_TIMELINE_JS: &str = r##"
 /// Above the lines sits the voice spectrogram of every leg, one row
 /// each on the same time axis, and a marker shows where the running
 /// audio is.
+/// The per-leg quality metrics as JSON, for the small "quality per
+/// leg" bar chart in the expanded media panel.
+///
+/// Numbers are the real values (not the `*_mult10` / `*_mult1000`
+/// integers the DB stores): MOS and jitter in ms, loss as a fraction
+/// of the packets, delay in ms. A missing metric is `null` — the chart
+/// draws a dash instead of a zero bar, so "not measured" never reads
+/// as "measured as perfect".
+fn quality_json(rtp: &cdr::RtpLeg) -> String {
+    fn num(v: Option<f64>) -> String {
+        match v {
+            Some(x) => format!("{x}"),
+            None => "null".into(),
+        }
+    }
+    format!(
+        "{{\"mos\":{},\"jitter\":{},\"rtcp_jitter\":{},\"loss\":{},\"delay\":{}}}",
+        num(rtp.mos_lqo_mult10.map(|v| v as f64 / 10.0)),
+        num(rtp.avg_jitter_mult10.map(|v| v as f64 / 10.0)),
+        // 65535 is VoIPmonitor's "no RTCP report received" sentinel.
+        num(rtp.rtcp_maxjitter.filter(|v| *v != 65535).map(|v| v as f64)),
+        num(rtp.loss_perc_mult1000.map(|v| v as f64 / 1000.0)),
+        num(rtp.delay_avg_mult100.map(|v| v as f64 / 100.0)),
+    )
+}
+
 fn render_rtp_chart_panel(
     base_path: &str,
     cdr_id: u64,
@@ -2896,6 +3248,44 @@ fn render_rtp_chart_panel(
     // No playable leg at all -> hide the button instead of showing a
     // control that could only ever fail.
     let play_hidden = if has_a || has_b { "" } else { " hidden" };
+
+    // Download buttons: one per leg plus the combined stereo file
+    // (leg A in the left channel, leg B in the right).
+    let mut downloads = String::new();
+    if has_a {
+        downloads.push_str(&format!(
+            "<a class=\"link-btn media-dl\" href=\"{base_path}/cdr/{cdr_id}/audio.wav?leg=a&amp;download=1\" \
+             download=\"cdr-{cdr_id}-leg-a.wav\">⬇ A leg (.wav)</a>"
+        ));
+    }
+    if has_b {
+        downloads.push_str(&format!(
+            "<a class=\"link-btn media-dl\" href=\"{base_path}/cdr/{cdr_id}/audio.wav?leg=b&amp;download=1\" \
+             download=\"cdr-{cdr_id}-leg-b.wav\">⬇ B leg (.wav)</a>"
+        ));
+    }
+    if has_a || has_b {
+        downloads.push_str(&format!(
+            "<a class=\"link-btn media-dl\" href=\"{base_path}/cdr/{cdr_id}/audio.wav?leg=both&amp;download=1\" \
+             download=\"cdr-{cdr_id}-both-legs.wav\">⬇ Both legs (stereo .wav)</a>"
+        ));
+    }
+    let downloads_html = if downloads.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"media-downloads\">{downloads}</span>")
+    };
+
+    // The per-leg quality chart only makes sense when VoIPmonitor
+    // actually recorded quality numbers.
+    let has_quality = rtp_a.is_populated() || rtp_b.is_populated();
+    let expand_hidden = if has_quality { "" } else { " hidden" };
+    let quality = format!(
+        "{{\"a\":{},\"b\":{}}}",
+        quality_json(rtp_a),
+        quality_json(rtp_b)
+    );
+
     format!(
         "<h2>Media timeline</h2>\
          <p class=\"muted small\">\
@@ -2909,11 +3299,25 @@ fn render_rtp_chart_panel(
            </button>\
            <span id=\"media-position\" class=\"muted small\">—</span>\
            <span id=\"media-summary\" class=\"muted small\"></span>\
+           {downloads_html}\
+           <button type=\"button\" id=\"media-expand\" class=\"link-btn\" \
+                   aria-expanded=\"false\"{expand_hidden}>⤢ Expand</button>\
          </div>\
-         <div class=\"rtp-chart-container\">\
+         <div class=\"rtp-chart-container\" id=\"rtp-chart-container\">\
            <canvas id=\"rtp-chart\" height=\"440\" aria-label=\"RTP jitter / MOS timeline\"></canvas>\
            <p id=\"rtp-chart-empty\" class=\"muted small\" hidden>\
              No RTP packets found in the on-disk pcap archive.\
+           </p>\
+         </div>\
+         <div class=\"quality-panel\" id=\"quality-panel\" hidden>\
+           <h3>Quality per leg</h3>\
+           <canvas id=\"quality-chart\" height=\"260\" \
+                   aria-label=\"MOS and jitter per leg\"></canvas>\
+           <p class=\"muted small\">\
+             VoIPmonitor's stored aggregates per leg. \"Avg interarrival\"\
+             is the average packet-to-packet gap, not RFC 3550 smoothed\
+             jitter — see \"RTCP max jitter\" for the RFC estimate that\
+             matches Wireshark.\
            </p>\
          </div>\
          <p class=\"muted small media-hint\">\
@@ -2923,7 +3327,10 @@ fn render_rtp_chart_panel(
            where that leg actually carried RTP; the pink line is the\
            playback position of the running stream.\
          </p>\
+         <script type=\"application/json\" id=\"rtp-quality\">{quality}</script>\
          <script>{js}</script>",
+        downloads_html = downloads_html,
+        quality = quality,
         js = js,
     )
 }
