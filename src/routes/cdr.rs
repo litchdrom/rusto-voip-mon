@@ -2285,8 +2285,13 @@ const MEDIA_TIMELINE_JS: &str = r##"
   const playBtn = document.getElementById('media-play-all');
   const posLabel = document.getElementById('media-position');
   // The spectrogram band above the chart holds one row per leg, so
-  // every stream is visible at the same time.
-  const SPEC_BAND_PX = 150;
+  // every stream is visible at the same time. Its height is computed
+  // at runtime: the spectrogram rows and the jitter/MOS plot area all
+  // end up exactly the same height, so the panel reads as equal lanes.
+  let specBandPx = 150;
+  // What the chart spends on the legend and the x axis. It does not
+  // depend on the band, so it is measured once and reused.
+  let chartOverheadPx = 0;
 
   // ---- shared state ------------------------------------------------
   let chart = null;
@@ -2577,7 +2582,7 @@ const MEDIA_TIMELINE_JS: &str = r##"
   async function loadSpectrogram(leg) {
     const audio = await legBuffer(leg);
     if (!audio) return null;
-    const img = buildSpectrogram(audio, 1000, 160);
+    const img = buildSpectrogram(audio, 1000, specImageHeight());
     if (!img) return null;
     // The WAV is rendered against the call's time zero, so the image
     // starts at 0 and covers the whole call span -- including the
@@ -2586,7 +2591,7 @@ const MEDIA_TIMELINE_JS: &str = r##"
     const span = timeline.duration > 0
       ? Math.min(audio.duration, timeline.duration)
       : audio.duration;
-    const spec = { canvas: img, startSec: 0, endSec: span };
+    const spec = { canvas: img, startSec: 0, endSec: span, audio: audio, h: specImageHeight() };
     specs[leg] = spec;
     return spec;
   }
@@ -2601,7 +2606,7 @@ const MEDIA_TIMELINE_JS: &str = r##"
     const ls = legs();
     if (!ls.length) return [];
     const top = 3;
-    const bottom = SPEC_BAND_PX - 3;
+    const bottom = specBandPx - 3;
     const gap = 5;
     const h = (bottom - top - gap * (ls.length - 1)) / ls.length;
     return ls.map(function(l, i) {
@@ -2675,6 +2680,71 @@ const MEDIA_TIMELINE_JS: &str = r##"
       ctx.fillStyle = '#e6e9ef';
       ctx.fillText(text, area.left + 7, row.y0 + 11);
       ctx.restore();
+    });
+  }
+
+  // ---- equal-height layout -------------------------------------------
+  // The canvas carries three lanes: the A spectrogram row, the B
+  // spectrogram row and the jitter/MOS plot area. They must all be the
+  // same height. The band above the plot area holds the n spectrogram
+  // rows, so with P the band height, Q the plot height, H the canvas
+  // height and C the legend + x-axis overhead:
+  //
+  //     (P - 6 - 5*(n-1)) / n  ==  Q          (the rows fill the band)
+  //     Q                     ==  H - P - C   (what is left of the canvas)
+  //
+  // Solving for P gives the band height, and the chart reserves it with
+  // layout.padding.top.
+  function syncBandHeight() {
+    if (!chart) return;
+    const H = chart.canvas.clientHeight;
+    if (!H) return;
+    const n = Math.max(1, legs().length);
+    if (!chartOverheadPx && chart.chartArea) {
+      // The legend and the x axis do not move when the band grows, so
+      // one measurement is enough.
+      chartOverheadPx = Math.max(0, H - chart.options.layout.padding.top - chart.chartArea.height);
+    }
+    const P = Math.max(80, Math.round(
+      (n * (H - chartOverheadPx) + 6 + 5 * (n - 1)) / (n + 1)));
+    if (P === specBandPx && chart.options.layout.padding.top === P) return;
+    specBandPx = P;
+    chart.options.layout.padding.top = P;
+    chart.update('none');
+  }
+
+  // The spectrogram image is stretched into its row, so a row that
+  // changed size a lot gets a sharper image.
+  function specImageHeight() {
+    const rows = specRows();
+    if (!rows.length) return 160;
+    const rowH = rows[0].y1 - rows[0].y0;
+    return Math.min(420, Math.max(120, Math.round(rowH * 2)));
+  }
+
+  function respecIfNeeded() {
+    const target = specImageHeight();
+    ['a', 'b'].forEach(function(leg) {
+      const s = specs[leg];
+      if (!s || !s.audio) return;
+      if (s.h && Math.abs(s.h - target) <= Math.max(24, target * 0.2)) return;
+      const img = buildSpectrogram(s.audio, 1000, target);
+      if (!img) return;
+      s.canvas = img;
+      s.h = target;
+    });
+  }
+
+  let syncPending = false;
+  function scheduleSync() {
+    if (syncPending) return;
+    syncPending = true;
+    requestAnimationFrame(function() {
+      syncPending = false;
+      const before = specBandPx;
+      syncBandHeight();
+      if (specBandPx !== before) respecIfNeeded();
+      redraw();
     });
   }
 
@@ -3040,12 +3110,13 @@ const MEDIA_TIMELINE_JS: &str = r##"
     if (expanded) drawQualityChart();
     // The canvas has to be re-measured after the container changed.
     if (chart && typeof chart.resize === 'function') chart.resize();
-    redraw();
+    scheduleSync();
   }
 
   if (expandBtn) expandBtn.addEventListener('click', toggleExpand);
   window.addEventListener('resize', function() {
     if (qualityPanel && !qualityPanel.hidden) drawQualityChart();
+    scheduleSync();
   });
 
   wirePlayback();
@@ -3118,8 +3189,10 @@ const MEDIA_TIMELINE_JS: &str = r##"
           // spectrogram band shows through.
           backgroundColor: 'rgba(0,0,0,0)',
           // Reserve the top of the canvas for the spectrogram band.
-          // The band and the plot area then share one x scale.
-          layout: { padding: { top: SPEC_BAND_PX } },
+          // The band and the plot area then share one x scale. The
+          // height is corrected right after the chart is built, so the
+          // rows and the plot area come out the same height.
+          layout: { padding: { top: 150 } },
           scales: {
             x: {
               type: 'linear',
@@ -3159,6 +3232,9 @@ const MEDIA_TIMELINE_JS: &str = r##"
         },
         plugins: [overlayPlugin],
       });
+      // The spectrogram rows and the plot area must be the same
+      // height -- fix the layout before the first paint.
+      syncBandHeight();
 
       if (!data.a_to_b.length && !data.b_to_a.length) {
         canvas.hidden = true;
@@ -3289,8 +3365,8 @@ fn render_rtp_chart_panel(
     format!(
         "<h2>Media timeline</h2>\
          <p class=\"muted small\">\
-           Per-second jitter (RFC 3550 smoothed) and MOS estimate\
-           computed from the on-disk RTP pcap. Fetched lazily — no\
+           Per-second jitter (RFC 3550 smoothed) and MOS estimate \
+           computed from the on-disk RTP pcap. Fetched lazily — no \
            blocking cost on initial page load.\
          </p>\
          <div class=\"media-controls\">\
@@ -3314,17 +3390,17 @@ fn render_rtp_chart_panel(
            <canvas id=\"quality-chart\" height=\"260\" \
                    aria-label=\"MOS and jitter per leg\"></canvas>\
            <p class=\"muted small\">\
-             VoIPmonitor's stored aggregates per leg. \"Avg interarrival\"\
-             is the average packet-to-packet gap, not RFC 3550 smoothed\
-             jitter — see \"RTCP max jitter\" for the RFC estimate that\
+             VoIPmonitor's stored aggregates per leg. \"Avg interarrival\" \
+             is the average packet-to-packet gap, not RFC 3550 smoothed \
+             jitter — see \"RTCP max jitter\" for the RFC estimate that \
              matches Wireshark.\
            </p>\
          </div>\
          <p class=\"muted small media-hint\">\
-           Above the chart: the voice spectrogram of every leg, one row each\
-           (A on top, B below) on the same time axis — frequency on the\
-           vertical axis, logarithmic scale. The bracket under a row marks\
-           where that leg actually carried RTP; the pink line is the\
+           Above the chart: the voice spectrogram of every leg, one row each \
+           (A on top, B below) on the same time axis — frequency on the \
+           vertical axis, logarithmic scale. The bracket under a row marks \
+           where that leg actually carried RTP; the pink line is the \
            playback position of the running stream.\
          </p>\
          <script type=\"application/json\" id=\"rtp-quality\">{quality}</script>\
@@ -5126,5 +5202,80 @@ mod csv_tests {
         let json = serde_json::to_string(&s).expect("CdrSummary must serialize");
         assert!(json.contains("\"id\":99"));
         assert!(json.contains("\"mos_str\":\"4.2\""));
+    }
+}
+
+#[cfg(test)]
+mod media_panel_tests {
+    use super::*;
+
+    fn panel() -> String {
+        let a = cdr::RtpLeg {
+            mos_lqo_mult10: Some(44),
+            avg_jitter_mult10: Some(5),
+            payload: Some(0),
+            ..Default::default()
+        };
+        let b = cdr::RtpLeg {
+            mos_lqo_mult10: Some(41),
+            avg_jitter_mult10: Some(1),
+            payload: Some(0),
+            ..Default::default()
+        };
+        render_rtp_chart_panel("", 42, &a, &b)
+    }
+
+    /// The panel text is built with Rust `\` line continuations, which
+    /// swallow the newline AND the indentation of the next line. A
+    /// missing space before the continuation therefore welds two words
+    /// together ("MOS estimatecomputed"). These assertions pin the
+    /// sentence spacing so it cannot silently rot again.
+    #[test]
+    fn the_panel_text_keeps_its_word_spacing() {
+        let html = panel();
+        for expected in [
+            "MOS estimate computed from the on-disk RTP pcap",
+            "no blocking cost on initial page load",
+            "\"Avg interarrival\" is the average packet-to-packet gap",
+            "the RFC estimate that matches Wireshark",
+            "one row each (A on top, B below)",
+            "The bracket under a row marks where that leg actually carried RTP",
+            "the pink line is the playback position of the running stream",
+        ] {
+            assert!(
+                html.contains(expected),
+                "panel text lost a space: expected {expected:?} in the rendered panel"
+            );
+        }
+        for welded in [
+            "estimatecomputed",
+            "noblocking",
+            "each(A on top",
+            "markswhere",
+            "thepink",
+            "theplayback",
+            "thatmatches",
+        ] {
+            assert!(
+                !html.contains(welded),
+                "panel text welded two words together: {welded:?}"
+            );
+        }
+    }
+
+    /// The three lanes of the media panel -- the A spectrogram row, the
+    /// B spectrogram row and the jitter/MOS plot area -- must come out
+    /// the same height. The band height is computed at runtime, so the
+    /// helpers have to stay in place.
+    #[test]
+    fn the_media_panel_computes_equal_lane_heights() {
+        let js = MEDIA_TIMELINE_JS;
+        assert!(js.contains("let specBandPx"));
+        assert!(js.contains("function syncBandHeight()"));
+        assert!(js.contains("function respecIfNeeded()"));
+        assert!(js.contains("function specImageHeight()"));
+        // The band must no longer be a fixed pixel constant: the layout
+        // is solved from the canvas height instead.
+        assert!(!js.contains("const SPEC_BAND_PX"));
     }
 }
