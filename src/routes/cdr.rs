@@ -1482,6 +1482,132 @@ struct SeqArrow {
     tint: bool,
 }
 
+/// The call-flow actors — the endpoints the diagram draws a lifeline
+/// for, and the letters (A, B, C, ...) both the diagram and the SIP
+/// message-flow table use to name them.
+///
+/// The same list feeds both views on purpose: "INVITE A -> B" in the
+/// table is exactly the arrow between the A and B lifelines in the
+/// picture above it.
+struct SeqActors {
+    /// (ip, port, from_sdp) per actor. The port is the one first
+    /// observed for that IP and stays fixed for the actor -- for SIP
+    /// the listening port on each endpoint is constant across the
+    /// dialog. `0` means "the source data carried no port".
+    list: Vec<(String, u16, bool)>,
+    /// The CSS role of each actor: "caller", "callee", "relay" or
+    /// "advertised".
+    roles: Vec<&'static str>,
+}
+
+impl SeqActors {
+    /// How many actors there are.
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The letter of an actor: A, B, C, ...
+    fn letter(&self, i: usize) -> char {
+        (b'A' + i as u8) as char
+    }
+
+    /// The letter of the actor with this IP, if it is one.
+    fn letter_of(&self, ip: &str) -> Option<char> {
+        self.list.iter().position(|a| a.0 == ip).map(|i| self.letter(i))
+    }
+
+    /// "A -> B" -- the hop a message took. Empty when one of the
+    /// ends is not one of the actors (a DTMF event to an unknown
+    /// address, ...).
+    fn hop(&self, src_ip: &str, dst_ip: &str) -> String {
+        match (self.letter_of(src_ip), self.letter_of(dst_ip)) {
+            (Some(s), Some(d)) => format!("{} \u{2192} {}", s, d),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Build the call-flow actor list from the SIP message stream.
+///
+/// The order is the order of the letters:
+///   A = the caller (the source of the first SIP message),
+///   B = the peer it talks to (the destination of that message),
+///   then every other IP that sends or receives a SIP message -- a
+///   proxy relaying the dialog gets its own column, and so does the
+///   callee it invites in turn,
+///   then the SDP-advertised media addresses.
+fn seq_actors(messages: &[cdr::SipMessage]) -> SeqActors {
+    // Only real SIP messages count. VoIPmonitor keeps RTP and
+    // DTMF-event rows in the same table, and their addresses would
+    // otherwise show up as actors.
+    let sip: Vec<&cdr::SipMessage> = messages
+        .iter()
+        .filter(|m| cdr::is_sip_message_row(m))
+        .collect();
+    let first = sip.iter().find(|m| !m.src_ip_str.is_empty());
+    // First observed port for caller / callee. `0` means "no port
+    // info came from the source data" -- typical for installs where
+    // the sip_msg DB path can't recover ports and the pcap parse
+    // didn't run. The renderer omits the `:N` suffix in that case.
+    let (caller_ip, callee_ip, caller_port, callee_port) =
+        first.map_or((String::new(), String::new(), 0, 0), |m| {
+            (
+                m.src_ip_str.clone(),
+                m.dst_ip_str.clone(),
+                m.src_port,
+                m.dst_port,
+            )
+        });
+    let mut list: Vec<(String, u16, bool)> = Vec::new();
+    let push = |list: &mut Vec<(String, u16, bool)>, ip: &str, port: u16, from_sdp: bool| {
+        if !ip.is_empty() && !list.iter().any(|a| a.0 == ip) {
+            list.push((ip.to_string(), port, from_sdp));
+        }
+    };
+    push(&mut list, &caller_ip, caller_port, false);
+    push(&mut list, &callee_ip, callee_port, false);
+    // Every other signalling peer. A proxy that relays the dialog
+    // sends its own INVITE to the real callee, and that callee is a
+    // full participant -- it needs a lifeline of its own instead of
+    // hiding behind the proxy.
+    for m in sip.iter() {
+        push(&mut list, &m.src_ip_str, m.src_port, false);
+        push(&mut list, &m.dst_ip_str, m.dst_port, false);
+    }
+    // Discover additional media endpoints from SDP bodies.
+    for m in sip.iter() {
+        for sdp_ip in cdr::parse_sdp_c_lines(&m.content) {
+            push(&mut list, &sdp_ip, 0, true);
+        }
+    }
+    // Cap at 6 actors -- beyond that the diagram becomes unreadable.
+    list.truncate(6);
+    // The role of each actor, for the CSS:
+    //   1. The first actor is always the SIP caller.
+    //   2. The actor that is the destination of the first message is
+    //      the callee. We can't rely on "last index" because the
+    //      other signalling peers and the SDP addresses come after.
+    //   3. SDP-discovered actors -> "advertised", so the CSS dims
+    //      them: they are media addresses, not signalling peers.
+    //   4. Any other signalling peer -> "relay" (a proxy).
+    let roles: Vec<&'static str> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (ip, _, from_sdp))| {
+            if i == 0 {
+                "caller"
+            } else if !*from_sdp && !callee_ip.is_empty() && ip == &callee_ip {
+                "callee"
+            } else if *from_sdp {
+                "advertised"
+            } else {
+                "relay"
+            }
+        })
+        .collect();
+    SeqActors { list, roles }
+}
+
 /// Cut a label down to the width it may occupy. The reason phrases
 /// VoIPmonitor stores ("your call is important to us") are far wider
 /// than the arrow they belong to, so the diagram shows a shortened
@@ -1818,94 +1944,13 @@ fn render_sngrep_flow(
         return String::new();
     }
 
-    // Build the actor list. Start with caller + callee from the
-    // first observed outgoing message's src/dst IPs, then add any
-    // SDP-discovered media IPs (c= lines) that aren't already in
-    // the list. This makes proxy / RTPEngine scenarios visible as
-    // additional columns — e.g. caller → proxy → callee with the
-    // proxy's IP showing up in SDP.
-    //
-    // Each actor remembers how it was discovered:
-    //   * from_sdp = false → came from SIP signaling (caller/callee)
-    //   * from_sdp = true  → came from an SDP c= line (advertised
-    //     media address; the actual signaling peer is elsewhere)
-    // The renderer uses this to label middleware-style actors
-    // ("advertised") differently from real SIP peers so operators
-    // don't read them as separate call participants.
-    let first = messages.iter().find(|m| !m.src_ip_str.is_empty());
-    // First observed port for caller / callee. `0` means "no port
-    // info came from the source data" — typical for installs where
-    // the sip_msg DB path can't recover ports and the pcap parse
-    // didn't run. The renderer omits the `:N` suffix in that case.
-    let (caller_ip, callee_ip, caller_port, callee_port) =
-        first.map_or((String::new(), String::new(), 0, 0), |m| {
-            (
-                m.src_ip_str.clone(),
-                m.dst_ip_str.clone(),
-                m.src_port,
-                m.dst_port,
-            )
-        });
-    // (ip, port, from_sdp) tuples. Port is captured at the
-    // moment the IP is first observed (the same message that
-    // introduced the IP) and stays fixed for that actor — for SIP
-    // the listening port on each endpoint is constant across the
-    // dialog. Caller/callee land first with from_sdp=false; any
-    // SDP-discovered IP that isn't already in the list gets
-    // from_sdp=true and port=0 (SDP `c=` lines only carry the
-    // connection address, not the port).
-    let mut actors: Vec<(String, u16, bool)> = Vec::new();
-    let push_actor = |actors: &mut Vec<(String, u16, bool)>,
-                       ip: String,
-                       port: u16,
-                       from_sdp: bool| {
-        if !ip.is_empty() && !actors.iter().any(|a| a.0 == ip) {
-            actors.push((ip, port, from_sdp));
-        }
-    };
-    push_actor(&mut actors, caller_ip.clone(), caller_port, false);
-    push_actor(&mut actors, callee_ip.clone(), callee_port, false);
-    // Discover additional media endpoints from SDP bodies.
-    for m in messages.iter() {
-        for sdp_ip in cdr::parse_sdp_c_lines(&m.content) {
-            push_actor(&mut actors, sdp_ip, 0, true);
-        }
-    }
-    // Cap at 6 actors — beyond that the diagram becomes unreadable.
-    actors.truncate(6);
+    // The actor list -- the same list the SIP message-flow table
+    // uses for its hop column, so a letter means the same endpoint
+    // in the picture and in the table.
+    let actors = seq_actors(&messages);
     let actor_idx = |ip: &str| -> Option<usize> {
-        actors.iter().position(|a| a.0 == ip)
+        actors.list.iter().position(|a| a.0 == ip)
     };
-
-    // The role of each actor, for the CSS.
-    //
-    // Role priority:
-    //   1. First actor is always the SIP caller (always
-    //      signaling, never SDP).
-    //   2. The actor whose IP matches the SIP signaling
-    //      dst is the callee. We can't rely on
-    //      "last index" because SDP-discovered IPs come
-    //      AFTER the caller/callee pair and can end up
-    //      at the trailing position.
-    //   3. SDP-discovered actors → "advertised" so CSS
-    //      dims them.
-    //   4. Reserved for future signaling-side middleware
-    //      → "media".
-    let roles: Vec<&'static str> = actors
-        .iter()
-        .enumerate()
-        .map(|(i, (ip, _, from_sdp))| {
-            if i == 0 {
-                "caller"
-            } else if !*from_sdp && !callee_ip.is_empty() && ip == &callee_ip {
-                "callee"
-            } else if *from_sdp {
-                "advertised"
-            } else {
-                "media"
-            }
-        })
-        .collect();
 
     // Time axis: relative to the first message's timestamp.
     let t_min = messages.iter().map(|m| m.calldate).min().unwrap();
@@ -1944,8 +1989,16 @@ fn render_sngrep_flow(
             }
         }
 
+        // The tooltip carries the peer letters too, so hovering an
+        // arrow names the same hop the message-flow table shows.
+        let hop = actors.hop(&m.src_ip_str, &m.dst_ip_str);
+        let hop_prefix = if hop.is_empty() {
+            String::new()
+        } else {
+            format!("{hop} \u{b7} ")
+        };
         let title = format!(
-            "{} {} {} \u{2192} {} @ {}",
+            "{hop_prefix}{} {} {} \u{2192} {} @ {}",
             m.method,
             m.response_text,
             html_escape(&m.src_ip_str),
@@ -2057,7 +2110,7 @@ fn render_sngrep_flow(
 
     let total = messages.len();
     let n_actors = actors.len();
-    let svg = render_seq_svg(&arrows, &actors, &roles);
+    let svg = render_seq_svg(&arrows, &actors.list, &actors.roles);
 
     format!(
         "<h2>Call flow</h2>\
@@ -2065,7 +2118,9 @@ fn render_sngrep_flow(
            {total} SIP messages across {n_actors} actor{s}, time top-to-bottom. \
            Outgoing solid blue arrows, incoming dashed amber arrows. \
            Boxes labelled <em>advertised</em> are media addresses from the SDP \
-           connection line \u{2014} not separate signaling peers.\
+           connection line \u{2014} not separate signaling peers. A box \
+           labelled <em>relay</em> is a further signaling peer the dialog \
+           passed through, such as a proxy.\
          </p>\
          <div class=\"seq-diagram\">\
            {svg}\
@@ -3459,6 +3514,9 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
     if messages.is_empty() {
         return String::new();
     }
+    // The same actor list the call-flow diagram uses, so the hop
+    // column can name the peers with the diagram's letters.
+    let actors = seq_actors(messages);
     let mut out = String::from("<h2>SIP message flow</h2>");
     out.push_str(&format!(
         "<p class=\"muted small\">{} message{} (capped at 500)</p>",
@@ -3468,6 +3526,7 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
     out.push_str("<table class=\"cdrs sip-timeline\"><thead><tr>");
     out.push_str("<th class=\"num\">time</th>");
     out.push_str("<th class=\"num\">dir</th>");
+    out.push_str("<th>hop</th>");
     out.push_str("<th>method</th>");
     out.push_str("<th class=\"num\">code</th>");
     out.push_str("<th>from</th>");
@@ -3491,7 +3550,7 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
         let src = html_escape(&m.src_ip_str);
         let dst = html_escape(&m.dst_ip_str);
         let content_type = html_escape(&m.content_type);
-        // Raw body goes in its own <tr> with colspan=7 so it spans
+        // Raw body goes in its own <tr> with colspan=8 so it spans
         // the full table width instead of being squeezed into the
         // last column. The message row keeps only a compact toggle;
         // `toggleSipBody` reveals the sibling row. Rows are emitted
@@ -3519,14 +3578,24 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
             let content = html_escape(&m.content);
             format!(
                 "<tr class=\"sip-body-row\" hidden>\
-                   <td colspan=\"7\"><pre class=\"sip-body-pre\">{content}</pre></td>\
+                   <td colspan=\"8\"><pre class=\"sip-body-pre\">{content}</pre></td>\
                  </tr>"
             )
+        };
+        // The hop -- which peers this message went between, in the
+        // same A / B / C letters the call-flow diagram above uses.
+        // Empty when one of the ends is not one of the actors.
+        let hop = actors.hop(&m.src_ip_str, &m.dst_ip_str);
+        let (hop_class, hop_display) = if hop.is_empty() {
+            (" hop-none", "\u{2014}".to_string())
+        } else {
+            ("", hop)
         };
         out.push_str(&format!(
             "<tr class=\"sip-row\">\
                <td class=\"num small\">{ts}</td>\
                <td class=\"num {dir_class}\">{dir_arrow}</td>\
+               <td class=\"hop{hop_class}\" title=\"{hop_title}\">{hop_display}</td>\
                <td><span class=\"sip-method {method_class}\">{method}</span></td>\
                <td class=\"num {code_class}\" title=\"{resp_text}\">{resp_display}</td>\
                <td>{from}<br><span class=\"muted small\">{src}</span></td>\
@@ -3534,6 +3603,7 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
                <td>{toggle_html}</td>\
              </tr>{body_html}",
             method = html_escape(&m.method),
+            hop_title = format!("{src} \u{2192} {dst}"),
         ));
     }
     out.push_str("</tbody></table>");
@@ -4374,7 +4444,7 @@ mod sip_render_tests {
 
     #[test]
     fn sip_body_toggle_targets_a_full_width_sibling_row() {
-        // The raw body must live in its own <tr> with colspan=7, not
+        // The raw body must live in its own <tr> with colspan=8, not
         // inside the message row's last column. `toggleSipBody`
         // finds it via `toggle.closest('tr').nextElementSibling`, so
         // the two rows must be emitted adjacently and the body row
@@ -4395,8 +4465,8 @@ mod sip_render_tests {
             "body row must be a hidden sibling <tr>; got:\n{html}"
         );
         assert!(
-            html.contains("colspan=\"7\""),
-            "body row must span all 7 columns; got:\n{html}"
+            html.contains("colspan=\"8\""),
+            "body row must span all 8 columns; got:\n{html}"
         );
         assert!(
             html.contains("class=\"sip-body-pre\""),
@@ -4444,6 +4514,86 @@ mod sip_render_tests {
             "exactly the message row's own </tr> should sit between the \
              toggle and the body row -- an extra row would break \
              nextElementSibling:\n{html}"
+        );
+    }
+
+    #[test]
+    fn sip_timeline_names_the_peer_hop_of_every_message() {
+        // Proxy scenario: A invites B, B invites C. The hop column
+        // spells the hop out with the same letters the call-flow
+        // diagram gives its lifelines, so the table and the picture
+        // above it read the same way.
+        let mut invite = mk_msg("INVITE", 0, 0.0);
+        invite.src_ip_str = "10.0.0.1".into();
+        invite.dst_ip_str = "10.0.0.2".into();
+        let mut relayed = mk_msg("INVITE", 0, 0.1);
+        relayed.src_ip_str = "10.0.0.2".into();
+        relayed.dst_ip_str = "10.0.0.3".into();
+        let html = render_sip_timeline(&[invite, relayed]);
+        assert!(
+            html.contains(">A \u{2192} B<"),
+            "the first hop must read A -> B; got:\n{html}"
+        );
+        assert!(
+            html.contains(">B \u{2192} C<"),
+            "the relayed hop must read B -> C; got:\n{html}"
+        );
+    }
+
+    #[test]
+    fn sip_timeline_hop_is_blank_for_an_unknown_endpoint() {
+        // A non-SIP row (the RTP / DTMF-event rows VoIPmonitor keeps
+        // in the same table) whose endpoints are not actors gets a
+        // dash, not a made-up letter.
+        let mut invite = mk_msg("INVITE", 0, 0.0);
+        invite.src_ip_str = "10.0.0.1".into();
+        invite.dst_ip_str = "10.0.0.2".into();
+        let mut rtp = mk_msg("", 0, 0.2);
+        rtp.src_ip_str = "198.51.100.5".into();
+        rtp.dst_ip_str = "198.51.100.6".into();
+        let html = render_sip_timeline(&[invite, rtp]);
+        assert!(
+            html.contains("hop-none"),
+            "an unknown endpoint must not get a hop; got:\n{html}"
+        );
+    }
+
+    #[test]
+    fn seq_diagram_gives_a_relayed_peer_its_own_lifeline() {
+        // A -> B, then B -> C. The peer the proxy invites in turn is
+        // a full participant: it needs a lifeline of its own, or the
+        // second INVITE has nowhere to go.
+        let mut invite = mk_msg("INVITE", 0, 0.0);
+        invite.src_ip_str = "10.0.0.1".into();
+        invite.dst_ip_str = "10.0.0.2".into();
+        let mut relayed = mk_msg("INVITE", 0, 0.1);
+        relayed.src_ip_str = "10.0.0.2".into();
+        relayed.dst_ip_str = "10.0.0.3".into();
+        let html = render_sngrep_flow(
+            &[invite, relayed],
+            None,
+            None,
+            "",
+            "",
+            None,
+            None,
+            "",
+            "",
+        );
+        // Three actor boxes at the top and three at the bottom.
+        assert_eq!(
+            html.matches("class=\"seq-actor-letter\"").count(),
+            6,
+            "the relayed peer must get its own lifeline; got:\n{html}"
+        );
+        assert!(
+            html.contains("10.0.0.3"),
+            "the relayed peer must be labelled; got:\n{html}"
+        );
+        // The arrow tooltip names the hop with the same letters.
+        assert!(
+            html.contains("A \u{2192} B \u{b7}"),
+            "the arrow tooltip must name the hop; got:\n{html}"
         );
     }
 

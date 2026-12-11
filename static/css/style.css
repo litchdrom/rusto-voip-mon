@@ -516,6 +516,18 @@ table.sip-timeline .sip-row:hover {
 }
 .dir-out { color: var(--accent); }
 .dir-in  { color: var(--fg-muted); }
+/* The hop column: which peers the message went between, spelled with
+   the same A / B / C letters the call-flow diagram above gives its
+   lifelines. A proxy scenario reads as "A -> B" then "B -> C". */
+table.sip-timeline .hop {
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--fg);
+}
+table.sip-timeline .hop-none {
+  color: var(--fg-muted);
+  font-weight: 400;
+}
 .sip-method {
   display: inline-block;
   padding: 1px 6px;
@@ -774,7 +786,7 @@ table.rtp-audio th {
    read it as a separate signaling peer. */
 .seq-svg .seq-actor[data-role="caller"] .seq-actor-letter { color: var(--accent); }
 .seq-svg .seq-actor[data-role="callee"] .seq-actor-letter { color: #fbbf24; }
-.seq-svg .seq-actor[data-role="media"] .seq-actor-letter { color: #4ade80; }
+.seq-svg .seq-actor[data-role="relay"] .seq-actor-letter { color: #a78bfa; }
 .seq-svg .seq-actor[data-role="advertised"] .seq-actor-rect {
   stroke: #4a5468;
   stroke-dasharray: 4 3;
