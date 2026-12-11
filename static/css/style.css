@@ -700,249 +700,107 @@ table.rtp-audio th {
   flex: 0 0 auto;
 }
 
-/* Call-flow sequence diagram — column-oriented table.
-   Header row: time | actor[0] | actor[1] | ... | actor[N-1].
-   Each actor is one detected endpoint (caller / callee / SDP-
-   discovered media relay). Rows are one per SIP message; the
-   directional arrow + method/code text lands in the cells of
-   the message's source and destination actors. RTP rows between
-   last 2xx/ACK and first BYE use the same N-actor shape with the
-   actual RTP endpoints.
+/* Call-flow sequence diagram — a server-rendered SVG.
+   Every actor (caller / callee / SDP-discovered media relay) gets a
+   fixed column and every SIP message is an arrow between the two
+   lifelines it actually travels between. Rows are one per message,
+   time offset on the left; the RTP rows between the last 2xx/ACK and
+   the first BYE use the same shape with the real RTP endpoints.
 
    Visual conventions:
-   - Vertical column dividers (border-right on every cell except
-     the last) make actor boundaries obvious.
    - Outgoing arrows solid blue (var(--accent)), incoming dashed
      amber (#fbbf24).
-   - The arrow + message live INSIDE the actor's cell, so the eye
-     can follow the conversation flow row-by-row without
-     cross-referencing two columns. */
+   - The wrapper scrolls horizontally when the window is too narrow,
+     so the picture is never squashed into an unreadable strip. */
 .seq-diagram {
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
   margin: 12px 0;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
 }
-.seq-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
-  font-size: 13px;
-  table-layout: fixed;
-}
-/* Time column on the left — narrow, right-aligned, monospace. */
-.seq-table .seq-time-cell {
-  width: 70px;
-  padding: 8px 12px;
-  text-align: right;
-  color: var(--fg-muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  vertical-align: middle;
-  white-space: nowrap;
-}
-/* Each actor cell hosts a single lifeline (vertical line through
-   the middle) and optionally a top/bottom actor box. The lifeline
-   is drawn via a `::before` pseudo-element so it can extend
-   through every message row regardless of cell content. */
-.seq-table .seq-actor-cell {
-  position: relative;
-  width: 110px;
-  padding: 0;
-  vertical-align: top;
-}
-.seq-table .seq-actor-cell::before {
-  content: '';
-  position: absolute;
-  left: 50%;
-  top: 0;
-  bottom: 0;
-  border-left: 1px solid #3a4256;
-  z-index: 0;
-}
-/* Actor boxes at the top and bottom of the diagram. The
-   `z-index: 1` keeps the opaque box above the lifeline so the
-   line appears to terminate at the box edge. The box itself
-   follows the sngrep / sip-diagrams.netlify.app idiom: light
-   rounded rectangle with the actor letter on top and the IP
-   below in muted text. */
-.seq-table .seq-actor-box {
-  position: relative;
-  z-index: 1;
-  display: inline-block;
-  margin: 12px 4px;
-  padding: 6px 10px;
-  background: var(--bg-elev-2);
-  border: 1px solid #3a4256;
-  border-radius: 6px;
-  text-align: center;
-  vertical-align: top;
-  min-width: 60px;
-}
-.seq-table .seq-actor-letter {
-  font-weight: 700;
-  font-size: 14px;
-  letter-spacing: 0;
-}
-.seq-table .seq-actor-ip {
-  font-size: 10px;
-  color: var(--fg-muted);
-  margin-top: 2px;
-  /* Most IPs (15-char IPv4) fit the actor box without breaking, but
-     the occasional IPv6 / FQDN would overflow the 110px cell and
-     bleed into the next lifeline. `overflow-wrap: anywhere` lets the
-     address stay on one line when it fits, then breaks mid-token
-     (between colons / dots) only when it doesn't — visibly cleaner
-     than `break-all` for the common case. The port suffix (when
-     present) sits on its own block line below, so an over-long IP
-     still won't push the box taller than three lines. */
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
-}
-.seq-table .seq-actor-box[data-role="caller"]  .seq-actor-letter { color: var(--accent); }
-.seq-table .seq-actor-box[data-role="callee"]  .seq-actor-letter { color: #fbbf24; }
-.seq-table .seq-actor-box[data-role="media"]   .seq-actor-letter { color: #4ade80; }
-/* SDP-advertised actors (Asterisk external_media_address, RTPEngine
-   advertise, MediaProxy, etc.) get a dim treatment so operators
-   reading the diagram don't mistake them for a separate SIP peer.
-   Dashed border + muted colors tell the eye "this is metadata
-   about where media is anchored, not a third box that sent SIP". */
-.seq-table .seq-actor-box[data-role="advertised"] {
-  border-style: dashed;
-  border-color: #4a5468;
-  background: transparent;
-  opacity: 0.78;
-}
-.seq-table .seq-actor-box[data-role="advertised"] .seq-actor-letter {
-  color: var(--fg-muted);
-  font-weight: 600;
-}
-.seq-table .seq-actor-box[data-role="advertised"] .seq-actor-ip {
-  color: var(--fg-muted);
-  opacity: 0.85;
-}
-/* Port suffix sits on its own block line right under the IP.
-   Same muted family as the IP so it reads as a continuation of
-   the address; only rendered when the source data carried port
-   info (pcap parser) — DB-path and SDP-discovered actors skip the
-   line entirely. The `.seq-actor-ip` line above stays `nowrap`
-   so the IP itself never wraps mid-octet; the port picks up the
-   slack on its own row. */
-.seq-table .seq-actor-port {
+.seq-svg {
   display: block;
-  color: var(--fg-muted);
-  opacity: 0.8;
-  font-weight: 600;
-  font-size: 10px;
-  margin-top: 1px;
-  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
-}
-/* "advertised" caption tucked under the IP — the explicit label
-   that ties the dim box back to the legend in the paragraph above
-   the diagram. */
-.seq-table .seq-actor-source {
-  font-size: 9px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--fg-muted);
-  margin-top: 3px;
-  opacity: 0.85;
-}
-/* Message cells sit in the LAST column (after all actor cells).
-   The CSS-drawn arrow inside uses negative horizontal margins
-   to extend from the first actor's lifeline to the last actor's
-   lifeline, regardless of the cell's own width. That's the
-   sngrep / sip-diagrams idiom: arrows span the message lane
-   between lifelines, not just across one cell. */
-.seq-table .seq-msg-cell {
-  position: relative;
-  padding: 14px 0;
-  vertical-align: middle;
-  text-align: center;
-}
-.seq-table .seq-msg-cell.seq-msg-header {
-  padding: 0;
-}
-.seq-table .seq-msg-label {
-  font-weight: 600;
-  margin-bottom: 8px;
-  font-size: 13px;
-  white-space: nowrap;
-  /* Negative side margins pull the label out of the cell so it
-     can extend slightly beyond if the label is wide. */
-  padding: 0 8px;
-}
-.seq-table .seq-method-sep {
-  color: var(--fg-muted);
-  margin: 0 4px;
-}
-/* The horizontal arrow. The negative margins pull the arrow
-   line so its tips land ON the leftmost / rightmost lifelines
-   (i.e. at the centre of the first / last actor cell). For a
-   2-actor diagram that means -55px on each side (half the
-   110px actor cell width). */
-.seq-table .seq-arrow {
-  position: relative;
-  height: 1px;
-  margin: 0 -55px;
-}
-.seq-table .seq-arrow-out {
-  background-color: var(--accent);
-}
-.seq-table .seq-arrow-out::after {
-  content: '';
-  position: absolute;
-  right: -1px;
-  top: -4px;
-  width: 0;
-  height: 0;
-  border-left: 8px solid var(--accent);
-  border-top: 5px solid transparent;
-  border-bottom: 5px solid transparent;
-}
-.seq-table .seq-arrow-in {
-  /* Dashed amber line — the dashed pattern uses a repeating
-     gradient so each segment is the same colour. */
-  background-image: repeating-linear-gradient(
-    to right,
-    #fbbf24 0,
-    #fbbf24 6px,
-    transparent 6px,
-    transparent 12px
-  );
-}
-.seq-table .seq-arrow-in::after {
-  content: '';
-  position: absolute;
-  left: -1px;
-  top: -4px;
-  width: 0;
-  height: 0;
-  border-right: 8px solid #fbbf24;
-  border-top: 5px solid transparent;
-  border-bottom: 5px solid transparent;
-}
-/* Self-loop arrow: short stub pointing right back at the same
-   lifeline. Override the negative margin from .seq-arrow so the
-   stub stays inside the msg-cell rather than spanning across
-   other lifelines. */
-.seq-table .seq-arrow-self {
-  width: 30%;
   margin: 0 auto;
-  background-color: var(--fg-muted);
 }
-.seq-table .seq-arrow-self::after {
-  content: '';
-  position: absolute;
-  right: -1px;
-  top: -4px;
-  width: 0;
-  height: 0;
-  border-left: 6px solid var(--fg-muted);
-  border-top: 4px solid transparent;
-  border-bottom: 4px solid transparent;
+/* SVG text takes its colour from `color`, so the method / response
+   code classes below keep working unchanged. */
+.seq-svg text {
+  fill: currentColor;
+}
+.seq-svg .seq-lifeline {
+  stroke: #3a4256;
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+.seq-svg .seq-actor-rect {
+  fill: var(--bg-elev-2);
+  stroke: #3a4256;
+  stroke-width: 1;
+}
+.seq-svg .seq-actor-letter {
+  font-size: 13px;
+  font-weight: 700;
+}
+.seq-svg .seq-actor-ip,
+.seq-svg .seq-actor-port {
+  font-size: 10px;
+  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
+  color: var(--fg-muted);
+}
+.seq-svg .seq-actor-source {
+  font-size: 8px;
+  letter-spacing: 0.08em;
+  color: var(--fg-muted);
+}
+.seq-svg .seq-time {
+  font-size: 10px;
+  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
+  color: var(--fg-muted);
+}
+.seq-svg .seq-msg-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+.seq-svg .seq-rtp-endpoints {
+  font-size: 9px;
+  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
+  color: var(--fg-muted);
+}
+/* Actor roles: the caller in accent blue, the callee in amber, an
+   SDP-advertised media address dimmed and dashed so operators don't
+   read it as a separate signaling peer. */
+.seq-svg .seq-actor[data-role="caller"] .seq-actor-letter { color: var(--accent); }
+.seq-svg .seq-actor[data-role="callee"] .seq-actor-letter { color: #fbbf24; }
+.seq-svg .seq-actor[data-role="media"] .seq-actor-letter { color: #4ade80; }
+.seq-svg .seq-actor[data-role="advertised"] .seq-actor-rect {
+  stroke: #4a5468;
+  stroke-dasharray: 4 3;
+}
+.seq-svg .seq-actor[data-role="advertised"] .seq-actor-letter { color: var(--fg-muted); }
+.seq-svg .seq-actor[data-role="advertised"] .seq-actor-ip { opacity: 0.85; }
+/* Arrows: outgoing solid blue, incoming dashed amber, a self-message
+   a muted stub off the actor's own lifeline. */
+.seq-svg .seq-arrow {
+  fill: none;
+  stroke-width: 1.5;
+}
+.seq-svg .seq-arrow-out { stroke: var(--accent); }
+.seq-svg .seq-arrow-in {
+  stroke: #fbbf24;
+  stroke-dasharray: 5 4;
+}
+.seq-svg .seq-arrow-self { stroke: var(--fg-muted); }
+.seq-svg .seq-arrowhead { stroke: none; }
+.seq-svg .seq-arrowhead.seq-arrow-out { fill: var(--accent); }
+.seq-svg .seq-arrowhead.seq-arrow-in { fill: #fbbf24; }
+.seq-svg .seq-arrowhead.seq-arrow-self { fill: var(--fg-muted); }
+/* The RTP rows get a faint green band so the media phase stands out. */
+.seq-svg .seq-row-tint {
+  fill: rgba(74, 222, 128, 0.06);
+  stroke: none;
 }
 /* Method / code colour coding. */
 .seq-method { font-weight: 700; }
@@ -958,27 +816,17 @@ table.rtp-audio th {
 .seq-code.sip-4xx { color: #fb923c; }
 .seq-code.sip-5xx,
 .seq-code.sip-6xx { color: #f87171; }
-/* RTP rows: subtle green tint to flag "media flowing" + an
-   italic codec/count label. The arrow itself uses the same
-   seq-arrow-out / seq-arrow-in classes as SIP rows so the
+/* RTP rows: an italic codec/count label. The arrow itself uses the
+   same seq-arrow-out / seq-arrow-in classes as the SIP rows so the
    visual idiom is consistent. */
-.seq-row-rtp {
-  background: rgba(74, 222, 128, 0.06);
-}
 .seq-rtp-codec {
   font-weight: 700;
   font-style: italic;
   color: #4ade80;
-  margin-right: 6px;
 }
 .seq-rtp-count {
   color: var(--fg);
   font-style: italic;
-}
-.seq-rtp-endpoints {
-  margin-top: 2px;
-  font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
-  font-size: 10px;
 }
 
 /* Media-timeline chart panel (MOS + jitter line graph). The canvas

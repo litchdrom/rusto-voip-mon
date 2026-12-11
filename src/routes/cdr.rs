@@ -1438,6 +1438,353 @@ fn render_audio_players(
 /// Telephony > SIP Flows view.
 ///
 /// Returns "" when `messages` is empty (the section is then omitted).
+/// Geometry of the call-flow diagram.
+///
+/// The diagram is a server-rendered SVG: every actor gets a fixed
+/// column and every message becomes an arrow between two lifelines.
+/// The previous version was an HTML table whose message lane spanned
+/// the actor columns — with four actors (the proxy case) the lane took
+/// all the width and crushed the lifelines into the right edge, and
+/// the arrow geometry was hardcoded for exactly two actors. With
+/// computed geometry the picture stays readable however many actors a
+/// call drags in; the wrapper scrolls horizontally when the window is
+/// too narrow.
+const SEQ_TIME_W: f64 = 56.0;
+const SEQ_COL_W: f64 = 152.0;
+const SEQ_PAD: f64 = 12.0;
+const SEQ_ROW_H: f64 = 34.0;
+const SEQ_HEAD_H: f64 = 74.0;
+const SEQ_FOOT_H: f64 = 74.0;
+
+/// The x of an actor's lifeline.
+fn seq_actor_x(i: usize) -> f64 {
+    SEQ_PAD + SEQ_TIME_W + (i as f64 + 0.5) * SEQ_COL_W
+}
+
+/// One labelled arrow in the call-flow diagram.
+struct SeqArrow {
+    /// Time offset label, e.g. "+1.2s".
+    time: String,
+    /// The label in parts: (text, css class), so the method and the
+    /// response code keep their own colours.
+    parts: Vec<(String, &'static str)>,
+    /// A second line under the arrow — the RTP endpoints.
+    sub: Option<String>,
+    /// The source lifeline's x.
+    x1: f64,
+    /// The destination lifeline's x.
+    x2: f64,
+    /// "out" | "in" | "self".
+    dir: &'static str,
+    /// Tooltip text.
+    title: String,
+    /// Tint the row (the RTP rows).
+    tint: bool,
+}
+
+/// Cut a label down to the width it may occupy. The reason phrases
+/// VoIPmonitor stores ("your call is important to us") are far wider
+/// than the arrow they belong to, so the diagram shows a shortened
+/// version and keeps the full text in the tooltip.
+fn seq_truncate_label(
+    parts: &[(String, &'static str)],
+    max_px: f64,
+) -> (Vec<(String, &'static str)>, f64) {
+    const CH: f64 = 6.4; // px per character at 12px
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for (text, class) in parts {
+        let used: f64 = out
+            .iter()
+            .map(|(t, _)| t.chars().count() as f64 * CH)
+            .sum();
+        let w = text.chars().count() as f64 * CH;
+        if used + w <= max_px {
+            out.push((text.clone(), *class));
+            continue;
+        }
+        let room = (((max_px - used) / CH).floor() - 1.0).max(0.0) as usize;
+        let mut cut: String = text.chars().take(room).collect();
+        cut.push('\u{2026}');
+        out.push((cut, *class));
+        break;
+    }
+    let width = out
+        .iter()
+        .map(|(t, _)| t.chars().count() as f64 * CH)
+        .sum();
+    (out, width)
+}
+
+/// One actor box — the letter, the IP, the port and, for an
+/// SDP-advertised address, the caption that says so.
+fn seq_actor_box_svg(
+    letter: &str,
+    ip: &str,
+    port: u16,
+    from_sdp: bool,
+    role: &str,
+    cx: f64,
+    top: f64,
+) -> String {
+    let ip_w = ip.chars().count() as f64 * 6.2 + 20.0;
+    let w = ip_w.min(SEQ_COL_W - 14.0).max(66.0);
+    let mut h = 26.0;
+    let mut extra = String::new();
+    if port > 0 {
+        extra.push_str(&format!(
+            "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" class=\"seq-actor-port\">:{port}</text>",
+            top + 40.0
+        ));
+        h = 40.0;
+    }
+    if from_sdp {
+        extra.push_str(&format!(
+            "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" class=\"seq-actor-source\">advertised</text>",
+            top + h + 10.0
+        ));
+        h += 12.0;
+    }
+    format!(
+        "<g data-role=\"{role}\" class=\"seq-actor\">\
+         <title>{letter} \u{b7} {ip}{port_suffix}</title>\
+         <rect x=\"{rect_x:.1}\" y=\"{top:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"5\" class=\"seq-actor-rect\"/>\
+         <text x=\"{cx:.1}\" y=\"{letter_y:.1}\" text-anchor=\"middle\" class=\"seq-actor-letter\">{letter}</text>\
+         <text x=\"{cx:.1}\" y=\"{ip_y:.1}\" text-anchor=\"middle\" class=\"seq-actor-ip\">{ip}</text>\
+         {extra}\
+         </g>",
+        rect_x = cx - w / 2.0,
+        letter_y = top + 15.0,
+        ip_y = top + 28.0,
+        ip = html_escape(ip),
+        port_suffix = if port > 0 {
+            format!(":{port}")
+        } else {
+            String::new()
+        },
+    )
+}
+
+/// Render the call-flow diagram as an SVG.
+fn render_seq_svg(
+    arrows: &[SeqArrow],
+    actors: &[(String, u16, bool)],
+    roles: &[&'static str],
+) -> String {
+    let n = actors.len();
+    let width = SEQ_PAD + SEQ_TIME_W + n as f64 * SEQ_COL_W + SEQ_PAD;
+    let height = SEQ_HEAD_H + arrows.len() as f64 * SEQ_ROW_H + SEQ_FOOT_H;
+    let mut svg = String::new();
+    svg.push_str(&format!(
+        "<svg class=\"seq-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" aria-label=\"SIP call flow\">"
+    ));
+    // The lifelines: one dashed vertical line per actor.
+    for i in 0..n {
+        let x = seq_actor_x(i);
+        svg.push_str(&format!(
+            "<line x1=\"{x:.1}\" y1=\"{SEQ_HEAD_H:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" class=\"seq-lifeline\"/>",
+            height - SEQ_FOOT_H
+        ));
+    }
+    // The actor boxes, at the top and at the bottom.
+    for i in 0..n {
+        let letter = ((b'A' + i as u8) as char).to_string();
+        let (ip, port, from_sdp) = (&actors[i].0, actors[i].1, actors[i].2);
+        svg.push_str(&seq_actor_box_svg(
+            &letter,
+            ip,
+            port,
+            from_sdp,
+            roles[i],
+            seq_actor_x(i),
+            6.0,
+        ));
+        svg.push_str(&seq_actor_box_svg(
+            &letter,
+            ip,
+            port,
+            from_sdp,
+            roles[i],
+            seq_actor_x(i),
+            height - SEQ_FOOT_H + 6.0,
+        ));
+    }
+    // The rows: one arrow per message.
+    for (row, a) in arrows.iter().enumerate() {
+        let y = SEQ_HEAD_H + (row as f64 + 0.5) * SEQ_ROW_H;
+        let row_class = if a.tint {
+            format!("seq-row seq-row-{} seq-row-rtp", a.dir)
+        } else {
+            format!("seq-row seq-row-{}", a.dir)
+        };
+        svg.push_str(&format!("<g class=\"{row_class}\">"));
+        svg.push_str(&format!("<title>{}</title>", html_escape(&a.title)));
+        if a.tint {
+            svg.push_str(&format!(
+                "<rect x=\"0\" y=\"{:.1}\" width=\"{width:.0}\" height=\"{SEQ_ROW_H:.0}\" class=\"seq-row-tint\"/>",
+                SEQ_HEAD_H + row as f64 * SEQ_ROW_H
+            ));
+        }
+        svg.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" class=\"seq-time\">{}</text>",
+            SEQ_PAD + SEQ_TIME_W - 8.0,
+            y + 4.0,
+            html_escape(&a.time)
+        ));
+        let cls = match a.dir {
+            "out" => "seq-arrow-out",
+            "in" => "seq-arrow-in",
+            _ => "seq-arrow-self",
+        };
+        if a.dir == "self" {
+            // A self-message: a stub that goes right and comes back.
+            let x = a.x1;
+            let top = y - 10.0;
+            let bot = y + 10.0;
+            svg.push_str(&format!(
+                "<path d=\"M{x:.1},{top:.1} h26 v{:.1} h-26\" fill=\"none\" class=\"seq-arrow {cls}\"/>",
+                bot - top
+            ));
+            svg.push_str(&format!(
+                "<polygon points=\"{x:.1},{bot:.1} {:.1},{:.1} {:.1},{:.1}\" class=\"seq-arrowhead {cls}\"/>",
+                x + 8.0,
+                bot - 4.0,
+                x + 8.0,
+                bot + 4.0
+            ));
+        } else {
+            svg.push_str(&format!(
+                "<line x1=\"{:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" class=\"seq-arrow {cls}\"/>",
+                a.x1, a.x2
+            ));
+            let d = if a.x2 > a.x1 { 1.0 } else { -1.0 };
+            svg.push_str(&format!(
+                "<polygon points=\"{:.1},{y:.1} {:.1},{:.1} {:.1},{:.1}\" class=\"seq-arrowhead {cls}\"/>",
+                a.x2,
+                a.x2 - 9.0 * d,
+                y - 4.5,
+                a.x2 - 9.0 * d,
+                y + 4.5
+            ));
+        }
+        // The label, centred on the arrow.
+        let mid = (a.x1 + a.x2) / 2.0;
+        let max_w = (a.x2 - a.x1).abs() + 110.0;
+        let (parts, text_w) = seq_truncate_label(&a.parts, max_w);
+        let half = text_w / 2.0;
+        let mut lx = mid;
+        if lx - half < SEQ_PAD {
+            lx = SEQ_PAD + half;
+        }
+        if lx + half > width - SEQ_PAD {
+            lx = width - SEQ_PAD - half;
+        }
+        svg.push_str(&format!(
+            "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" xml:space=\"preserve\" class=\"seq-msg-label\">",
+            y - 9.0
+        ));
+        for (text, class) in &parts {
+            svg.push_str(&format!(
+                "<tspan class=\"{class}\">{}</tspan>",
+                html_escape(text)
+            ));
+        }
+        svg.push_str("</text>");
+        if let Some(sub) = &a.sub {
+            svg.push_str(&format!(
+                "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" class=\"seq-rtp-endpoints\">{}</text>",
+                y + 13.0,
+                html_escape(sub)
+            ));
+        }
+        svg.push_str("</g>");
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+/// The RTP-flow arrows that live between the last 2xx/ACK and the
+/// first BYE: one per direction, from the RTP source to the RTP
+/// destination, carrying the codec and the packet count.
+fn rtp_arrows(
+    time_label: &str,
+    a_pkts: Option<u32>,
+    a_codec: Option<&str>,
+    a_src: &str,
+    a_dst: &str,
+    b_pkts: Option<u32>,
+    b_codec: Option<&str>,
+    b_src: &str,
+    b_dst: &str,
+    n_actors: usize,
+    actor_idx: &dyn Fn(&str) -> Option<usize>,
+) -> Vec<SeqArrow> {
+    /// The compact codec form: "PCMA (G.711 A-law)" -> "PCMA".
+    fn short_codec(s: &str) -> &str {
+        match s.find(" (") {
+            Some(i) => &s[..i],
+            None => s,
+        }
+    }
+    let codec = match a_codec.map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        Some(c) => short_codec(c).to_string(),
+        None => match b_codec.map(|c| c.trim()).filter(|c| !c.is_empty()) {
+            Some(c) => short_codec(c).to_string(),
+            None => "RTP".to_string(),
+        },
+    };
+    let count = |n: Option<u32>| match n {
+        Some(n) => format!("{n} pkts"),
+        None => "\u{2014}".to_string(),
+    };
+    let a_count = count(a_pkts);
+    let b_count = count(b_pkts);
+    let mk = |src: &str, dst: &str, cnt: &str, is_out: bool| -> SeqArrow {
+        let (x1, x2) = match (actor_idx(src), actor_idx(dst)) {
+            (Some(s), Some(d)) => (seq_actor_x(s), seq_actor_x(d)),
+            // An endpoint that is not one of the actors still gets an
+            // arrow — across the whole diagram, as before.
+            _ => (seq_actor_x(0), seq_actor_x(n_actors.saturating_sub(1))),
+        };
+        SeqArrow {
+            time: time_label.to_string(),
+            parts: vec![
+                (codec.clone(), "seq-rtp-codec"),
+                (format!(" {cnt}"), "seq-rtp-count"),
+            ],
+            sub: Some(format!("{src} \u{2192} {dst}")),
+            x1,
+            x2,
+            dir: if is_out { "out" } else { "in" },
+            title: format!(
+                "RTP {dir}: {src} \u{2192} {dst} ({codec}, {cnt})",
+                dir = if is_out { "outgoing" } else { "incoming" }
+            ),
+            tint: true,
+        }
+    };
+    vec![
+        mk(a_src, a_dst, &a_count, true),
+        mk(b_src, b_dst, &b_count, false),
+    ]
+}
+
+/// Render the call flow as a UML sequence diagram.
+///
+/// One glance shows the dialog shape: an INVITE that gets through
+/// to 200 OK in 300 ms looks very different from an INVITE that
+/// spends 8 seconds bouncing between 100/180. With `direction`
+/// known (we set it from the CDR's `sipcallerip` against each
+/// message's `ip_src`), the two-lane layout naturally shows the
+/// caller → callee → caller → caller round-trips.
+///
+/// Every row is one SIP message: the time offset on the left, an
+/// arrow running from the source actor's lifeline to the destination
+/// actor's lifeline, with the method / response code on the arrow.
+/// Between setup (last 2xx/ACK) and teardown (first BYE) we render
+/// the RTP flow — the negotiated codec and the per-direction packet
+/// counts — as arrows between the RTP endpoints.
+///
+/// Returns "" when `messages` is empty (the section is then omitted).
 fn render_sngrep_flow(
     messages: &[cdr::SipMessage],
     rtp_a_pkts: Option<u32>,
@@ -1524,44 +1871,31 @@ fn render_sngrep_flow(
             push_actor(&mut actors, sdp_ip, 0, true);
         }
     }
-    // Cap at 6 actors — beyond that the table becomes unreadable.
+    // Cap at 6 actors — beyond that the diagram becomes unreadable.
     actors.truncate(6);
     let actor_idx = |ip: &str| -> Option<usize> {
         actors.iter().position(|a| a.0 == ip)
     };
 
-    // Time axis: relative to the first message's timestamp.
-    let t_min = messages.iter().map(|m| m.calldate).min().unwrap();
-
-    // Build the actor box HTML used at the top AND bottom of the
-    // diagram. Each box shows the actor's letter label (A/B/C…)
-    // plus its IP below — matches the classic UML sequence-diagram
-    // idiom from sip-diagrams.netlify.app where the actor has a
-    // small box at both ends of its lifeline.
+    // The role of each actor, for the CSS.
     //
-    // SDP-discovered actors (Asterisk `external_media_address`,
-    // RTPEngine, MediaProxy, etc.) get a third role `advertised`
-    // so CSS can dim them and a small `advertised` caption so
-    // operators don't read them as a separate SIP peer. The first
-    // and last actors always come from real SIP signaling so they
-    // keep the bold `caller` / `callee` styling.
-    let actor_boxes: Vec<String> = actors
+    // Role priority:
+    //   1. First actor is always the SIP caller (always
+    //      signaling, never SDP).
+    //   2. The actor whose IP matches the SIP signaling
+    //      dst is the callee. We can't rely on
+    //      "last index" because SDP-discovered IPs come
+    //      AFTER the caller/callee pair and can end up
+    //      at the trailing position.
+    //   3. SDP-discovered actors → "advertised" so CSS
+    //      dims them.
+    //   4. Reserved for future signaling-side middleware
+    //      → "media".
+    let roles: Vec<&'static str> = actors
         .iter()
         .enumerate()
-        .map(|(i, (ip, port, from_sdp))| {
-            // Role priority:
-            //   1. First actor is always the SIP caller (always
-            //      signaling, never SDP).
-            //   2. The actor whose IP matches the SIP signaling
-            //      dst is the callee. We can't rely on
-            //      "last index" because SDP-discovered IPs come
-            //      AFTER the caller/callee pair and can end up
-            //      at the trailing position.
-            //   3. SDP-discovered actors → "advertised" so CSS
-            //      dims them.
-            //   4. Reserved for future signaling-side middleware
-            //      → "media".
-            let role = if i == 0 {
+        .map(|(i, (ip, _, from_sdp))| {
+            if i == 0 {
                 "caller"
             } else if !*from_sdp && !callee_ip.is_empty() && ip == &callee_ip {
                 "callee"
@@ -1569,110 +1903,20 @@ fn render_sngrep_flow(
                 "advertised"
             } else {
                 "media"
-            };
-            // Letter label: A, B, C, … (skip I/O for legibility).
-            let letter = ((b'A' + i as u8) as char).to_string();
-            // Only SDP-derived actors get the caption — it would
-            // be noise on the always-signaling caller/callee.
-            let source_caption = if *from_sdp {
-                "<div class=\"seq-actor-source\">advertised</div>"
-            } else {
-                ""
-            };
-            // Port suffix: `:5060` / `:5061` / etc. when we know
-            // the actor's listening port. `port == 0` means the
-            // source data didn't carry port info (sip_msg DB path
-            // or SDP-discovered actors) — the renderer skips the
-            // suffix so we don't print `:0`. Ports come from the
-            // pcap parser (UDP transport header) for that
-            // source-of-truth; the DB path can't recover them.
-            //
-            // Rendered as its own block rather than appended to the
-            // IP line so the IP stays inside the 110px actor-cell
-            // even on IPv6+5060 or `172.29.31.103:5062`-style
-            // widths that would otherwise overflow and overlap the
-            // next actor's lifeline.
-            let port_html = if *port > 0 {
-                format!(
-                    "<div class=\"seq-actor-port\">:{port}</div>",
-                    port = port,
-                )
-            } else {
-                String::new()
-            };
-            format!(
-                "<div class=\"seq-actor-box\" data-role=\"{role}\">\
-                   <div class=\"seq-actor-letter\">{letter}</div>\
-                   <div class=\"seq-actor-ip\">{ip}</div>\
-                   {port_html}\
-                   {source_caption}\
-                 </div>",
-                ip = html_escape(ip),
-            )
+            }
         })
         .collect();
 
-    // Build the top + bottom actor rows. The structure mirrors
-    // a UML sequence diagram: time | actor_A | message lane |
-    // actor_B (rather than time | actor_A | actor_B | message
-    // lane). Putting the msg cell in the MIDDLE keeps the
-    // leftmost / rightmost actors anchored to the table edges
-    // with the signaling lane between them — matching the
-    // sngrep / sip-diagrams.netlify.app layout. For N>2 actors
-    // the message lane is centred between actor 0 and actor N-1
-    // with the additional actors arranged symmetrically inside.
-    //
-    // Specifically the row order is:
-    //   time | actor_0 | msg-cell | actor_1 | actor_2 | ... | actor_{N-1}
-    // i.e. msg-cell goes right after the first actor, with the
-    // remaining actors trailing to the right. With N=1 the
-    // msg-cell goes after actor 0 and the rightmost actor
-    // coincides with the lane edge — still readable.
-    let n = actors.len();
-    let first_actor_html = if n > 0 {
-        format!(
-            "<td class=\"seq-actor-cell\" data-actor-idx=\"0\">{}</td>",
-            actor_boxes[0]
-        )
-    } else {
-        String::new()
-    };
-    let rest_actors_html: String = (1..n)
-        .map(|i| format!(
-            "<td class=\"seq-actor-cell\" data-actor-idx=\"{i}\">{}</td>",
-            actor_boxes[i]
-        ))
-        .collect();
-    let actor_top_row = format!(
-        "<tr class=\"seq-actor-row seq-actor-top\">\
-           <td class=\"seq-time-cell\"></td>{first}\
-           <td class=\"seq-msg-cell seq-msg-header\"></td>{rest}\
-         </tr>",
-        first = first_actor_html,
-        rest = rest_actors_html,
-    );
-    let actor_bottom_row = format!(
-        "<tr class=\"seq-actor-row seq-actor-bottom\">\
-           <td class=\"seq-time-cell\"></td>{first}\
-           <td class=\"seq-msg-cell seq-msg-header\"></td>{rest}\
-         </tr>",
-        first = first_actor_html,
-        rest = rest_actors_html,
-    );
+    // Time axis: relative to the first message's timestamp.
+    let t_min = messages.iter().map(|m| m.calldate).min().unwrap();
+    let first_x = seq_actor_x(0);
+    let last_x = seq_actor_x(actors.len().saturating_sub(1));
 
-    // Walk messages, emitting one <tr> per row. Each row's cells are
-    //   time | actor[0] arrow | actor[1] arrow | ... | actor[N-1] arrow
-    // For an outgoing message from src→dst, we put a small "──►"
-    // in the cell of the actor closest to src, and the "method/code"
-    // in the LAST actor's cell (the destination side). Incoming
-    // messages are mirrored. The arrow's color (blue for out,
-    // amber for in) matches the conventional caller/callee
-    // styling.
-    let mut rows: Vec<String> = Vec::with_capacity(messages.len() + 2);
+    let mut arrows: Vec<SeqArrow> = Vec::new();
     let mut media_started = false;
     let mut media_inserted = false;
     // Track the time of the last 2xx/ACK — that's when media
-    // actually starts flowing. RTP rows use this as their time
+    // actually starts flowing. The RTP rows use this as their time
     // stamp instead of the surrounding BYE's time (which is when
     // media STOPS, not when it's "active").
     let mut media_start_time: Option<String> = None;
@@ -1684,25 +1928,24 @@ fn render_sngrep_flow(
         let method_class = sip_method_class(&m.method);
         let code_class = sip_code_class(m.response_num);
 
-        let method_disp = if m.method.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<span class=\"seq-method {method_class}\">{}</span>",
-                html_escape(&m.method)
-            )
-        };
-        let code_disp = if m.response_num == 0 {
-            String::new()
-        } else {
-            format!(
-                "<span class=\"seq-code {code_class}\">{}</span>",
-                m.response_num
-            )
-        };
+        // The label, in parts so the method and the response code
+        // keep their own colours: "INVITE", "200", "OK".
+        let mut parts: Vec<(String, &'static str)> = Vec::new();
+        if !m.method.is_empty() {
+            parts.push((m.method.clone(), method_class));
+        }
+        if m.response_num > 0 {
+            if !parts.is_empty() {
+                parts.push((" / ".to_string(), "seq-method-sep"));
+            }
+            parts.push((m.response_num.to_string(), code_class));
+            if !m.response_text.is_empty() {
+                parts.push((format!(" {}", m.response_text), code_class));
+            }
+        }
 
         let title = format!(
-            "{} {} {} → {} @ {}",
+            "{} {} {} \u{2192} {} @ {}",
             m.method,
             m.response_text,
             html_escape(&m.src_ip_str),
@@ -1710,101 +1953,39 @@ fn render_sngrep_flow(
             m.calldate.format("%H:%M:%S%.3f"),
         );
 
-        // Build the message row in the new UML sequence-diagram
-        // format: time | actor cell (lifeline only) | ... | actor
-        // cell (lifeline only). The arrow + method/code label live
-        // in a single cell that spans the entire message lane,
-        // with the arrow drawn via CSS so it spans from the source
-        // lifeline to the destination lifeline.
+        // Where the arrow runs: from the source actor's lifeline to
+        // the destination actor's lifeline.
         let src_idx = actor_idx(&m.src_ip_str);
         let dst_idx = actor_idx(&m.dst_ip_str);
-        // Self-loop (src == dst) renders as a self-pointing arrow
-        // on its own lifeline — same as a normal message except
-        // the arrow is shorter and doesn't cross any other
-        // lifeline.
-        let is_self_loop = Some(src_idx) == Some(dst_idx) && src_idx.is_some();
-        let arrow_dir = if is_self_loop {
-            "self"
-        } else if is_out {
-            "out"
-        } else {
-            "in"
-        };
-        let label = if m.method.is_empty() {
-            // Response code only: "100", "200 OK", "487 Request
-            // Terminated", etc.
-            if m.response_num > 0 {
-                format!(
-                    "<span class=\"seq-code {code_class}\">{}</span> {}",
-                    m.response_num,
-                    html_escape(&m.response_text)
-                )
-            } else {
-                String::new()
+        let (x1, x2, dir): (f64, f64, &'static str) = match (src_idx, dst_idx) {
+            // A self-message: a stub off the actor's own lifeline.
+            (Some(s), Some(d)) if s == d => {
+                (seq_actor_x(s), seq_actor_x(s), "self")
             }
-        } else if m.response_num > 0 {
-            // Method + response code: "INVITE / 200 OK".
-            format!(
-                "<span class=\"seq-method {method_class}\">{}</span>\
-                 <span class=\"seq-method-sep\"> / </span>\
-                 <span class=\"seq-code {code_class}\">{}</span> {}",
-                html_escape(&m.method),
-                m.response_num,
-                html_escape(&m.response_text)
-            )
-        } else {
-            // Method only (request).
-            format!(
-                "<span class=\"seq-method {method_class}\">{}</span>",
-                html_escape(&m.method)
-            )
+            (Some(s), Some(d)) => (
+                seq_actor_x(s),
+                seq_actor_x(d),
+                if is_out { "out" } else { "in" },
+            ),
+            // An endpoint that is not one of the actors still gets an
+            // arrow — across the whole diagram, as before.
+            _ => (
+                first_x,
+                last_x,
+                if is_out { "out" } else { "in" },
+            ),
         };
-        let n = actors.len();
-        let mut cells: Vec<String> = Vec::with_capacity(n + 2);
-        cells.push(format!(
-            "<td class=\"seq-time-cell\">{}</td>",
-            rel_time
-        ));
-        // Push the first actor's lifeline cell (A), then the
-        // spanning msg-cell, then the remaining actor cells (B,
-        // C, …). This keeps actor 0 anchored to the left edge
-        // and actor N-1 anchored to the right edge of the table,
-        // with the signaling lane centred between them.
-        if n > 0 {
-            cells.push(format!(
-                "<td class=\"seq-actor-cell\" data-actor-idx=\"0\"></td>"
-            ));
-        }
-        let arrow_class = match arrow_dir {
-            "out" => "seq-arrow-out",
-            "in" => "seq-arrow-in",
-            _ => "seq-arrow-self",
-        };
-        // The msg-cell sits in the middle of the table (between
-        // actor 0 and the rest). The CSS-drawn arrow inside uses
-        // negative horizontal margins so it visually spans from
-        // the left-most lifeline to the right-most lifeline —
-        // matching the sngrep / sip-diagrams idiom where the
-        // arrowhead lands on the destination lifeline.
-        let msg_cell = format!(
-            "<td class=\"seq-msg-cell\" data-msg-dir=\"{arrow_dir}\">\
-               <div class=\"seq-msg-label\">{label}</div>\
-               <div class=\"seq-arrow {arrow_cls}\"></div>\
-             </td>",
-            arrow_cls = arrow_class,
-        );
-        cells.push(msg_cell);
-        for i in 1..n {
-            cells.push(format!(
-                "<td class=\"seq-actor-cell\" data-actor-idx=\"{i}\"></td>"
-            ));
-        }
-        let sip_row_html = format!(
-            "<tr class=\"seq-row seq-row-{}\" title=\"{}\">{}</tr>",
-            arrow_dir,
+
+        let sip_arrow = SeqArrow {
+            time: rel_time.clone(),
+            parts,
+            sub: None,
+            x1,
+            x2,
+            dir,
             title,
-            cells.join(""),
-        );
+            tint: false,
+        };
 
         // Track when media becomes active (first 2xx / ACK). The RTP
         // rows are inserted at this point — between the last 2xx/ACK
@@ -1813,23 +1994,25 @@ fn render_sngrep_flow(
         // down. The time stamp for the RTP row is the last 2xx/ACK
         // message's time offset (the moment media starts flowing),
         // not the BYE's time which is when media stops.
-        if !media_started {
-            let ack_or_2xx =
-                (!m.method.is_empty() && m.method == "ACK") ||
-                (m.response_num >= 200 && m.response_num < 300);
-            if ack_or_2xx {
-                media_started = true;
-                media_start_time = Some(rel_time.clone());
-            }
+        let ack_or_2xx = (!m.method.is_empty() && m.method == "ACK")
+            || (m.response_num >= 200 && m.response_num < 300);
+        if ack_or_2xx {
+            media_started = true;
+            // Keep the LAST 2xx/ACK time, not the first: in a proxy
+            // scenario the caller's 200 OK and the callee's 200 OK
+            // arrive in between, and the ACK is what really opens
+            // the media path. The RTP row therefore carries the time
+            // of the ACK that started the stream.
+            media_start_time = Some(rel_time.clone());
         }
-        // Insert RTP rows right before the first BYE/CANCEL after
+        // Insert the RTP rows right before the first BYE/CANCEL after
         // media. Push them BEFORE the current SIP row so they
         // visually appear above the BYE in the timeline (matching
         // the sngrep / Wireshark layout where the media stream is
         // shown between setup and teardown, not after teardown).
         if media_started && !media_inserted && (m.method == "BYE" || m.method == "CANCEL") {
             let rtp_time = media_start_time.as_deref().unwrap_or(&rel_time);
-            rows.push(rtp_row_html(
+            arrows.extend(rtp_arrows(
                 rtp_time,
                 rtp_a_pkts,
                 rtp_a_codec.as_deref(),
@@ -1840,10 +2023,13 @@ fn render_sngrep_flow(
                 rtp_b_src,
                 rtp_b_dst,
                 actors.len(),
+                &actor_idx,
             ));
             media_inserted = true;
         }
-        rows.push(sip_row_html);
+        // The SIP row goes in AFTER the RTP rows above, so the media
+        // flow still sits between setup and teardown.
+        arrows.push(sip_arrow);
     }
     if media_started && !media_inserted {
         // No teardown message (call was abandoned without BYE);
@@ -1854,7 +2040,7 @@ fn render_sngrep_flow(
             .map(|m| (m.calldate - t_min).num_milliseconds())
             .unwrap_or(0);
         let last_time = format!("+{:.1}s", last_offset_ms as f64 / 1000.0);
-        rows.push(rtp_row_html(
+        arrows.extend(rtp_arrows(
             &last_time,
             rtp_a_pkts,
             rtp_a_codec.as_deref(),
@@ -1865,11 +2051,13 @@ fn render_sngrep_flow(
             rtp_b_src,
             rtp_b_dst,
             actors.len(),
+            &actor_idx,
         ));
     }
 
     let total = messages.len();
     let n_actors = actors.len();
+    let svg = render_seq_svg(&arrows, &actors, &roles);
 
     format!(
         "<h2>Call flow</h2>\
@@ -1877,164 +2065,15 @@ fn render_sngrep_flow(
            {total} SIP messages across {n_actors} actor{s}, time top-to-bottom. \
            Outgoing solid blue arrows, incoming dashed amber arrows. \
            Boxes labelled <em>advertised</em> are media addresses from the SDP \
-           connection line — not separate signaling peers.\
+           connection line \u{2014} not separate signaling peers.\
          </p>\
          <div class=\"seq-diagram\">\
-           <table class=\"seq-table\">\
-             <tbody>\
-               {actor_top_row}\
-               {rows}\
-               {actor_bottom_row}\
-             </tbody>\
-           </table>\
+           {svg}\
          </div>",
         s = if n_actors == 1 { "" } else { "s" },
-        rows = rows.join("\n"),
     )
 }
 
-/// Render the RTP-flow rows that live between the last 2xx/ACK and
-/// the first BYE. One row per direction with the actual RTP
-/// endpoints. Each row uses the same UML sequence-diagram shape as
-/// a SIP message row — a single spanning cell with the codec +
-/// packet-count label above a CSS-drawn arrow that spans from the
-/// source lifeline to the destination lifeline. The arrow's
-/// direction (left/right) and style (solid for outgoing, dashed
-/// for incoming) follows the same convention as the SIP rows.
-fn rtp_row_html(
-    time_label: &str,
-    a_pkts: Option<u32>,
-    a_codec: Option<&str>,
-    a_src: &str,
-    a_dst: &str,
-    b_pkts: Option<u32>,
-    b_codec: Option<&str>,
-    b_src: &str,
-    b_dst: &str,
-    n_actors: usize,
-) -> String {
-    let a_codec = a_codec.unwrap_or("").trim();
-    let b_codec = b_codec.unwrap_or("").trim();
-    // The codec field carries the descriptive form from
-    // codec_name_from_pt() — e.g. "PCMA (G.711 A-law)". For the
-    // compact flow-row display we want just the short token
-    // ("PCMA") that fits on one line alongside the packet count.
-    fn short_codec(s: &str) -> &str {
-        // Take everything before the first " (" or "(".
-        match s.find(" (") {
-            Some(i) => &s[..i],
-            None => s,
-        }
-    }
-    let codec = if !a_codec.is_empty() {
-        short_codec(a_codec).to_string()
-    } else if !b_codec.is_empty() {
-        short_codec(b_codec).to_string()
-    } else {
-        "RTP".to_string()
-    };
-    let a_count = a_pkts
-        .map(|n| format!("{} pkts", n))
-        .unwrap_or_else(|| "—".to_string());
-    let b_count = b_pkts
-        .map(|n| format!("{} pkts", n))
-        .unwrap_or_else(|| "—".to_string());
-
-    fn build_rtp_row(
-        codec: &str,
-        count: &str,
-        src_ip: &str,
-        dst_ip: &str,
-        time_label: &str,
-        n_actors: usize,
-        is_out: bool,
-        title: &str,
-    ) -> String {
-        let arrow_class = if is_out { "seq-arrow-out" } else { "seq-arrow-in" };
-        let dir_attr = if is_out { "out" } else { "in" };
-        let label = format!(
-            "<span class=\"seq-rtp-codec\">{codec}</span>\
-             <span class=\"seq-rtp-count\">{count}</span>\
-             <div class=\"seq-rtp-endpoints muted small\">{src} → {dst}</div>",
-            src = html_escape(src_ip),
-            dst = html_escape(dst_ip),
-        );
-        let mut cells = format!(
-            "<td class=\"seq-time-cell\">{time_label}</td>"
-        );
-        // Push actor 0's lifeline cell, then the spanning
-        // msg-cell, then the remaining actor cells. Keeps the
-        // leftmost actor anchored to the left edge and the
-        // rightmost actor anchored to the right edge — see the
-        // SIP-message loop for the matching structure.
-        if n_actors > 0 {
-            cells.push_str(&format!(
-                "<td class=\"seq-actor-cell\" data-actor-idx=\"0\"></td>"
-            ));
-        }
-        let msg_cell = format!(
-            "<td class=\"seq-msg-cell\" data-msg-dir=\"{dir}\">\
-               <div class=\"seq-msg-label\">{label}</div>\
-               <div class=\"seq-arrow {arrow_cls}\"></div>\
-             </td>",
-            dir = dir_attr,
-            arrow_cls = arrow_class,
-        );
-        cells.push_str(&msg_cell);
-        for i in 1..n_actors {
-            cells.push_str(&format!(
-                "<td class=\"seq-actor-cell\" data-actor-idx=\"{i}\"></td>"
-            ));
-        }
-        format!(
-            "<tr class=\"seq-row seq-row-{dir} seq-row-rtp\" title=\"{title}\">{cells}</tr>",
-            dir = dir_attr,
-            title = title,
-            cells = cells,
-        )
-    }
-
-    let outgoing_title = format!(
-        "RTP outgoing: {src} → {dst} ({codec}, {count})",
-        src = a_src,
-        dst = a_dst,
-        codec = codec,
-        count = a_count,
-    );
-    let incoming_title = format!(
-        "RTP incoming: {src} → {dst} ({codec}, {count})",
-        src = b_src,
-        dst = b_dst,
-        codec = codec,
-        count = b_count,
-    );
-
-    let outgoing = build_rtp_row(
-        &codec,
-        &a_count,
-        a_src,
-        a_dst,
-        time_label,
-        n_actors,
-        true,
-        &outgoing_title,
-    );
-    let incoming = build_rtp_row(
-        &codec,
-        &b_count,
-        b_src,
-        b_dst,
-        time_label,
-        n_actors,
-        false,
-        &incoming_title,
-    );
-    format!("{outgoing}{incoming}")
-}
-
-/// B leg" table with the most useful VoIPmonitor-derived quality
-/// metrics. Returns "" when neither leg has any data (failed calls,
-/// early hangups) so the section is omitted entirely.
 /// The "admin" link in the detail page's topbar. Built by a helper
 /// rather than inline in the `format!()` argument list: the outer
 /// format!'s named arguments are not in scope inside a nested
@@ -2049,6 +2088,10 @@ fn admin_link_html(base: &crate::paths::BasePath, is_admin: bool) -> String {
     )
 }
 
+/// Render the RTP stats panel — the per-leg ("A leg" / "B leg")
+/// table with the most useful VoIPmonitor-derived quality metrics.
+/// Returns "" when neither leg has any data (failed calls, early
+/// hangups) so the section is omitted entirely.
 fn render_rtp_stats(
     base_path: &str,
     cdr_id: u64,
@@ -4621,18 +4664,25 @@ mod sip_render_tests {
             "",
             "",
         );
-        // The port suffix rides on its own block line below the IP so
-        // the IP itself stays inside the 110px actor-cell even on
-        // long-IP + port combinations (the cosmetic fix the
-        // diagram needed when B's `:5060` started overlapping
-        // with C's lifeline).
+        // The port suffix rides on its own line below the IP so the
+        // IP itself stays inside the actor column even on long-IP +
+        // port combinations (the cosmetic fix the diagram needed
+        // when B's `:5060` started overlapping with C's lifeline).
         assert!(
-            html.contains("192.168.129.200</div><div class=\"seq-actor-port\">:5060"),
-            "actor A's box should render the IP followed by a port div on its own line"
+            html.contains("class=\"seq-actor-ip\">192.168.129.200</text>"),
+            "actor A's box should render the IP"
         );
         assert!(
-            html.contains("172.29.31.103</div><div class=\"seq-actor-port\">:5061"),
-            "actor B's box should render the IP followed by a port div on its own line"
+            html.contains("class=\"seq-actor-port\">:5060</text>"),
+            "actor A's box should render the port on its own line"
+        );
+        assert!(
+            html.contains("class=\"seq-actor-ip\">172.29.31.103</text>"),
+            "actor B's box should render the IP"
+        );
+        assert!(
+            html.contains("class=\"seq-actor-port\">:5061</text>"),
+            "actor B's box should render the port on its own line"
         );
     }
 
