@@ -183,20 +183,24 @@ pub fn write_wav_stereo(left: &[i16], right: &[i16], sample_rate: u32) -> Vec<u8
 /// renegotiated mid-call (or carries a mix of media and comfort
 /// noise) still produces the audio it can.
 ///
-/// The samples are placed at their **wall-clock** positions (the pcap
-/// arrival times), so the recording runs in real time: a pause in the
-/// stream becomes silence of the same length instead of being squeezed
-/// out. That is what keeps the playback marker on the media timeline
-/// pointing at the second you are actually hearing.
+/// The samples are placed on the **media clock** — the RTP timestamp.
+/// That timestamp advances by exactly one packet (160 samples = 20 ms
+/// at 8 kHz) per packet, whatever the network did with it, while the
+/// pcap arrival time carries the network's jitter. Placing the samples
+/// at the arrival time therefore leaves a gap or an overlap at every
+/// packet boundary — one click every 20 ms, which is what makes a
+/// recording sound robotic. On the media clock the packets sit exactly
+/// where the sender put them, the jitter is absorbed, and silence
+/// appears only where packets were really lost.
 ///
 /// `base_secs` is the **call's** time zero — the arrival time of the
 /// first RTP packet of the whole call, whichever leg it belongs to.
-/// Every leg is rendered against that same zero, so the two legs
-/// share one time origin: playing them together reproduces the call
-/// instead of two unrelated recordings that happen to sit next to
-/// each other. A leg that starts late therefore begins with the
-/// silence that really preceded it, and the second you hear in leg A
-/// is the same second as the second you hear in leg B.
+/// Every leg is rendered against that same zero, so the two legs share
+/// one time origin: playing them together reproduces the call instead
+/// of two unrelated recordings that happen to sit next to each other.
+/// A leg that starts late therefore begins with the silence that really
+/// preceded it, and the second you hear in leg A is the same second as
+/// the second you hear in leg B.
 ///
 /// Returns `None` when the payload type is not G.711, or when there
 /// is no media at all — the caller then omits the player rather than
@@ -226,14 +230,7 @@ pub fn encode_samples_from_rtp(
         return None;
     }
 
-    // Collect the media in capture order. RTP packets can arrive out
-    // of order on the wire, but VoIPmonitor's archive is written in
-    // capture order, which for a single stream is close enough to
-    // playback order. Sorting by sequence number would be more
-    // correct but breaks across SSRC changes and 16-bit wraparound;
-    // for intelligibility the capture order is what a phone hears
-    // anyway.
-    let media: Vec<&RtpPacket> = packets
+    let mut media: Vec<&RtpPacket> = packets
         .iter()
         .filter(|p| p.payload_type == payload_type)
         .collect();
@@ -242,53 +239,88 @@ pub fn encode_samples_from_rtp(
         return None;
     }
 
-    // Wall-clock placement. The older implementation concatenated the
-    // packets and filled *sequence-number* gaps with silence: gapless
-    // but time-compressed, so a pause in the stream (a hold, a
-    // one-way stretch) was squeezed out and the audio drifted ahead
-    // of the call it came from. Placing every packet at its arrival
-    // time puts the recording and the media timeline on one clock.
+    // --- the media clock ----------------------------------------------
+    //
+    // For G.711 the RTP clock IS the sample clock: the static payload
+    // types 0 and 8 are defined at 8 kHz, so one timestamp unit is one
+    // sample. The timestamp advances by exactly one packet (160 units =
+    // 20 ms) per packet, whatever the network did with it — the pcap
+    // arrival time, in contrast, carries the network's jitter.
+    //
+    // The reference is the timestamp of the earliest captured packet;
+    // the differences are taken with wrapping arithmetic so a stream
+    // that crosses the 32-bit wrap still lines up.
+    let first_ts = media
+        .iter()
+        .min_by(|a, b| a.arrival_secs.total_cmp(&b.arrival_secs))
+        .map(|p| p.rtp_ts)
+        .unwrap_or(0);
+    // Sort on the media clock so a packet that arrived out of order
+    // still lands where the sender put it.
+    media.sort_by_key(|p| p.rtp_ts.wrapping_sub(first_ts));
+
     let rate = G711_SAMPLE_RATE as f64;
     // The leading gap (the leg starts later than the call) is real
     // silence and is kept — that is what puts the two legs on one
     // clock. It is capped so a corrupt timestamp cannot blow the file
     // up into megabytes of silence.
     const MAX_LEAD_SECS: f64 = 600.0;
-    // A mid-stream gap is capped for the same reason.
-    const MAX_GAP_SECS: f64 = 10.0;
-    let mut cursor_secs: Option<f64> = None;
-    let mut positions: Vec<usize> = Vec::with_capacity(media.len());
-    let mut total_samples = 0usize;
-    for p in &media {
-        let offset = (p.arrival_secs - base_secs).max(0.0);
-        // Never move the cursor backwards — a reordered packet is
-        // placed at the position it would have had, not before the
-        // audio that followed it.
-        let cursor = match cursor_secs {
-            None => offset.min(MAX_LEAD_SECS),
-            Some(c) => offset.max(c).min(c + MAX_GAP_SECS),
-        };
-        let idx = (cursor * rate).round() as usize;
-        positions.push(idx);
-        total_samples = total_samples.max(idx + p.payload.len());
-        cursor_secs = Some(cursor);
-    }
+    // A mid-stream gap is capped for the same reason. It is generous:
+    // a real hold can be minutes long, and the gap it produces is the
+    // silence that was really there.
+    const MAX_GAP_SECS: f64 = 300.0;
+    let leg_start = media
+        .iter()
+        .map(|p| p.arrival_secs)
+        .fold(f64::INFINITY, f64::min);
+    let lead = ((leg_start - base_secs).max(0.0).min(MAX_LEAD_SECS) * rate).round() as usize;
 
-    let mut samples: Vec<i16> = vec![0i16; total_samples];
-    for (p, idx) in media.iter().zip(positions.into_iter()) {
+    let mut samples: Vec<i16> = Vec::new();
+    // Where the next packet starts. Every packet is written here and
+    // the cursor moves on by the packet's own length, so the audio is
+    // continuous: no gap where the network merely jittered, and no
+    // overlap where it arrived early.
+    let mut cursor = lead;
+    for p in &media {
+        let off = p.rtp_ts.wrapping_sub(first_ts);
+        if off > 0x8000_0000 {
+            // A timestamp from before the first packet — a late
+            // retransmission or a corrupt header. There is no place to
+            // put it.
+            continue;
+        }
+        let mut pos = lead + off as usize;
+        if pos < cursor {
+            // The sender's clock says this packet belongs before the
+            // audio that is already there. Overwriting would cut the
+            // running speech in half, so it goes right after it
+            // instead. (A stream whose timestamp does not advance at
+            // all lands here too — its packets are simply chained.)
+            pos = cursor;
+        }
+        if pos - cursor > (MAX_GAP_SECS * rate) as usize {
+            // A gap this big is a corrupt timestamp, not a hold. Keep
+            // the stream going instead of a five-minute hole.
+            pos = cursor;
+        }
+        if samples.len() < pos + p.payload.len() {
+            // The gap in between is the silence that was really there.
+            samples.resize(pos + p.payload.len(), 0);
+        }
         match payload_type {
             PT_PCMU => {
                 for (i, &b) in p.payload.iter().enumerate() {
-                    samples[idx + i] = decode_ulaw(b);
+                    samples[pos + i] = decode_ulaw(b);
                 }
             }
             PT_PCMA => {
                 for (i, &b) in p.payload.iter().enumerate() {
-                    samples[idx + i] = decode_alaw(b);
+                    samples[pos + i] = decode_alaw(b);
                 }
             }
             _ => unreachable!("is_wav_capable already filtered this"),
         }
+        cursor = pos + p.payload.len();
     }
 
     if samples.is_empty() {
@@ -314,12 +346,26 @@ mod tests {
         }
     }
 
-    /// A packet with an explicit sequence number and arrival time —
-    /// the arrival time is what places the samples on the timeline.
+    /// A packet with an explicit sequence number and arrival time.
     fn pkt_at(pt: u8, seq: u16, arrival_secs: f64, payload: Vec<u8>) -> RtpPacket {
         let mut p = pkt(pt, payload);
         p.seq = seq;
         p.arrival_secs = arrival_secs;
+        p
+    }
+
+    /// A packet with its RTP timestamp as well. The timestamp is the
+    /// media clock the samples are placed on — the arrival time is
+    /// only the wall clock, and it must not move the audio.
+    fn pkt_ts(
+        pt: u8,
+        seq: u16,
+        arrival_secs: f64,
+        rtp_ts: u32,
+        payload: Vec<u8>,
+    ) -> RtpPacket {
+        let mut p = pkt_at(pt, seq, arrival_secs, payload);
+        p.rtp_ts = rtp_ts;
         p
     }
 
@@ -510,27 +556,106 @@ mod tests {
 
     #[test]
     fn a_gap_in_the_stream_becomes_silence() {
-        // Two packets 60 ms apart at 8 kHz = 160 samples each. The
-        // first packet covers the first 20 ms, the second starts at
-        // 60 ms — so 40 ms of silence sit between them. The recording
-        // runs in real time, which is what keeps it lined up with the
-        // media timeline.
-        let a = pkt_at(0, 1, 0.0, vec![0xFF; 160]);
-        let b = pkt_at(0, 4, 0.06, vec![0xFF; 160]);
+        // Two packets whose MEDIA clock is 480 units apart (60 ms at
+        // 8 kHz), each carrying 160 samples. The first packet covers
+        // the first 20 ms, the second starts at 60 ms — so 40 ms of
+        // silence sit between them. The gap is read off the RTP
+        // timestamp, so it is the gap the sender left, not the one the
+        // network happened to make.
+        let a = pkt_ts(0, 1, 0.0, 0, vec![0xFF; 160]);
+        let b = pkt_ts(0, 4, 0.06, 480, vec![0xFF; 160]);
         let wav = encode_wav_from_rtp(&[a, b], 0, 0.0).expect("must produce a wav");
         // 44-byte header + (160 + 320 + 160) samples * 2 bytes
         assert_eq!(wav.len(), 44 + 640 * 2);
     }
 
+    /// The bug this guards against: the samples used to be placed at
+    /// the pcap ARRIVAL time, so every packet boundary the network
+    /// jittered by even a millisecond left a gap or an overlap — a
+    /// click every 20 ms, which is what makes a recording sound
+    /// robotic. On the media clock the network's jitter is invisible:
+    /// the recording comes out bit for bit the same whatever the
+    /// arrival times were.
+    #[test]
+    fn network_jitter_does_not_move_the_samples() {
+        // The same five packets, same media clock, wildly different
+        // arrival times. Each packet carries different audio, so a
+        // misplaced packet shows up in the comparison.
+        let media: Vec<u32> = (0..5).map(|i| i * 160).collect();
+        let smooth: Vec<RtpPacket> = media
+            .iter()
+            .enumerate()
+            .map(|(i, &ts)| {
+                pkt_ts(
+                    0,
+                    i as u16,
+                    i as f64 * 0.02,
+                    ts,
+                    vec![0x40 + i as u8; 160],
+                )
+            })
+            .collect();
+        let jittery: Vec<RtpPacket> = media
+            .iter()
+            .enumerate()
+            .map(|(i, &ts)| {
+                let wobble = [0.0f64, 0.011, -0.008, 0.017, -0.013][i];
+                pkt_ts(
+                    0,
+                    i as u16,
+                    i as f64 * 0.02 + wobble,
+                    ts,
+                    vec![0x40 + i as u8; 160],
+                )
+            })
+            .collect();
+
+        let a = encode_samples_from_rtp(&smooth, 0, 0.0).expect("smooth");
+        let b = encode_samples_from_rtp(&jittery, 0, 0.0).expect("jittery");
+        assert_eq!(a, b, "the arrival time moved the samples");
+        // 5 packets * 160 samples: no silence, no overlap.
+        assert_eq!(a.len(), 800);
+    }
+
+    /// The audible symptom, pinned down: with the samples on the media
+    /// clock the recording is the payloads back to back. The old
+    /// arrival-time placement cut a gap (a few milliseconds of
+    /// silence) or an overlap into every packet boundary — one click
+    /// every 20 ms, which is what makes a recording sound robotic.
+    #[test]
+    fn the_rendered_audio_has_no_gap_and_no_overlap_at_the_boundaries() {
+        let mut expected: Vec<i16> = Vec::new();
+        let mut packets: Vec<RtpPacket> = Vec::new();
+        for i in 0..5u32 {
+            // Every packet carries different audio, so a misplaced
+            // packet cannot hide.
+            let payload: Vec<u8> = (0..160).map(|j| 0x40 + i as u8 + (j % 3) as u8).collect();
+            for &b in &payload {
+                expected.push(decode_ulaw(b));
+            }
+            let wobble = [0.0f64, 0.011, -0.008, 0.017, -0.013][i as usize];
+            packets.push(pkt_ts(
+                0,
+                i as u16,
+                i as f64 * 0.02 + wobble,
+                i * 160,
+                payload,
+            ));
+        }
+        let samples = encode_samples_from_rtp(&packets, 0, 0.0).expect("samples");
+        assert_eq!(samples, expected);
+        assert_eq!(samples.len(), 800);
+    }
+
     #[test]
     fn sequence_numbers_do_not_affect_the_placement() {
         // A sequence reset (60000 -> 10) used to look like 60000 lost
-        // packets and filled the recording with silence. The timeline
-        // is driven by the arrival clock now, so the sequence number
-        // is irrelevant: the two packets land 20 ms apart and the file
+        // packets and filled the recording with silence. The media
+        // clock is the RTP timestamp now, so the sequence number is
+        // irrelevant: the two packets land 20 ms apart and the file
         // holds exactly their two payloads.
-        let a = pkt_at(0, 60000, 0.0, vec![0xFF; 160]);
-        let b = pkt_at(0, 10, 0.02, vec![0xFF; 160]);
+        let a = pkt_ts(0, 60000, 0.0, 0, vec![0xFF; 160]);
+        let b = pkt_ts(0, 10, 0.02, 160, vec![0xFF; 160]);
         let wav = encode_wav_from_rtp(&[a, b], 0, 0.0).expect("must produce a wav");
         // Only the two real packets — no silence inserted.
         assert_eq!(wav.len(), 44 + 2 * 160 * 2);
