@@ -68,10 +68,18 @@ sensor schema detected schema=SensorSchema { name_col: Some("name"), … }
 
 ```bash
 scp target/x86_64-unknown-linux-gnu/release/rusto-voip-mon user@server:/tmp/rusto-voip-mon
+scp static/css/style.css user@server:/tmp/style.css
 ssh user@server sudo install -m 0755 /tmp/rusto-voip-mon /opt/rusto-voip-mon/rusto-voip-mon
+ssh user@server sudo install -m 0644 /tmp/style.css /opt/rusto-voip-mon/static/css/style.css
 ssh user@server sudo systemctl restart rusto-voip-mon
 ssh user@server /opt/rusto-voip-mon/rusto-voip-mon --version   # → the commit it was built from
 ```
+
+Copy `static/` as well whenever the CSS/JS changed — the binary
+embeds the HTML, the stylesheet is served from disk, so a new binary
+with a stale `style.css` renders the new markup with the old rules.
+Hard-refresh the browser (Ctrl-Shift-R) afterwards: the stylesheet is
+cached.
 
 The binary stamps its own commit into `--version`, so a stale upload is
 obvious:
