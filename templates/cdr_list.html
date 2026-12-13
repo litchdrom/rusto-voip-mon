@@ -161,6 +161,29 @@
       </div>
     </details>
 
+    {# Media (RTP) IPs #}
+    <details class="multi-select">
+      <summary>
+        <span>Media IP(s)</span>
+        <span class="ms-count">{{ filters.media_ip_display }}</span>
+        <button type="button" class="ms-clear"
+                onclick="clearSection(this, 'text', ['checkbox'])">clear</button>
+      </summary>
+      <input type="text" name="media_ip" placeholder="Type custom IPs (comma-separated)" value="{{ filters.media_ip }}"
+             title="The hosts that carried the RTP — not the hosts that carried the signalling. In a proxied call those are a different pair. A call matches when EITHER media endpoint is one of these.">
+      <div class="chips">
+        {% for item in distinct.media_ips %}
+        <label class="chip {% if item.is_checked %}selected{% endif %}">
+          <input type="checkbox" name="media_ip" value="{{ item.value }}" {% if item.is_checked %}checked{% endif %}>
+          <span>{{ item.value }}</span>
+        </label>
+        {% endfor %}
+        {% if distinct.media_ips.len() == 0 %}
+          <span class="muted small">No media IPs in the last 7 days.</span>
+        {% endif %}
+      </div>
+    </details>
+
     {# SIP codes #}
     <details class="multi-select">
       <summary>
@@ -270,6 +293,7 @@
       <th>dst IP</th>
       <th class="num">:port</th>
       <th class="num">dur</th>
+      <th class="media">media</th>
       <th class="num">SIP</th>
       <th>reason</th>
       <th class="num">MOS</th>
@@ -298,6 +322,15 @@
       <td>{{ c.dst_ip_str }}</td>
       <td class="num">{{ c.dst_port_str }}</td>
       <td class="num">{% if let Some(v) = c.duration %}{{ v }}s{% endif %}</td>
+      <td class="media">
+        {% if !c.rtp_a.src_ip_str.is_empty() && !c.rtp_b.src_ip_str.is_empty() %}
+          <span title="RTP endpoints — the hosts that carried the media: {{ c.rtp_a.src_ip_str }} &rarr; {{ c.rtp_b.src_ip_str }}">{{ c.rtp_a.src_ip_str }} &rarr; {{ c.rtp_b.src_ip_str }}</span>
+        {% else if !c.rtp_a.src_ip_str.is_empty() %}
+          <span title="RTP endpoint: {{ c.rtp_a.src_ip_str }}">{{ c.rtp_a.src_ip_str }}</span>
+        {% else if !c.rtp_b.src_ip_str.is_empty() %}
+          <span title="RTP endpoint: {{ c.rtp_b.src_ip_str }}">{{ c.rtp_b.src_ip_str }}</span>
+        {% endif %}
+      </td>
       <td class="num">{% if let Some(v) = c.last_sip_response_num %}{{ v }}{% endif %}</td>
       <td><span class="reason-text" title="{{ c.reason_title }}">{{ c.reason }}</span></td>
       <td class="num">{{ c.mos_str }}</td>
@@ -306,7 +339,7 @@
       <td><a href="{{ base_path }}/cdr/{{ c.id }}">view</a></td>
     </tr>
     {% else %}
-    <tr><td colspan="15" class="muted center">No CDRs match the current filter.</td></tr>
+    <tr><td colspan="16" class="muted center">No CDRs match the current filter.</td></tr>
     {% endfor %}
   </tbody>
 </table>

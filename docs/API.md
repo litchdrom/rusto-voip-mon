@@ -206,6 +206,7 @@ defaults give "today's CDRs, page 1, 50 per page".
 | `caller_in` | exact (string) | repeated keys OR comma-separated — emits `caller IN (?, ?, ?)` (exact, index-friendly) |
 | `called_in` | exact (u64) | repeated keys OR comma-separated — parsed as `u64`, stringified on bind — emits `called IN (?, ?, ?)` |
 | `src_ip`, `dst_ip` | CSV | repeated keys OR comma-separated |
+| `media_ip` | CSV | RTP media endpoints (`cdr.a_saddr` / `cdr.b_saddr`) — repeated keys OR comma-separated; matches **either** leg, so a value is "any call whose media touched this host" |
 | `sip_code` | CSV | e.g. `486,487,503` |
 | `mos_min`, `mos_max` | `0.0 .. 5.0` | |
 | `duration_min`, `duration_max` | seconds | |

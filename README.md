@@ -24,8 +24,8 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     default TTL, list + revoke from the UI
 - **CDR list** (`GET /`)
   - Filters: time range, caller / called (substring **or** exact multi-value
-    IN-list), source / destination IP, SIP response code, MOS range, sensor
-    ID, duration
+    IN-list), source / destination IP, **media IP** (either RTP leg), SIP
+    response code, MOS range, sensor ID, duration
   - **Termination reason** column — why the call ended. VoIPmonitor keeps
     it as an FK into its `cdr_reason` lookup table
     (`cdr.reason_q850_text_id` / `cdr.reason_sip_text_id`) plus the numeric
@@ -504,6 +504,11 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     decoded to PCM and served as WAV (`GET /cdr/:id/audio.wav`), with the
     dynamic payload types (96-127) bound to their codec through the SDP's
     `a=rtpmap:` line
+  - **Media endpoints on the CDR list** — a `media` column shows the RTP
+    endpoints that actually carried the audio (`a_saddr → b_saddr`), which
+    on a proxied call are a completely different pair from the SIP
+    addresses. The `?media_ip=` filter matches either leg, and travels with
+    the CSV export and the batch pcap download
 - **Next**
   - (nothing queued — pick the next item)
 - **Later**

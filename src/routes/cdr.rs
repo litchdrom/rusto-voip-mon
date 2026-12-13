@@ -176,6 +176,10 @@ pub struct DistinctView {
     pub sensor_ids: Vec<DistinctItem>,
     pub src_ips: Vec<DistinctItem>,
     pub dst_ips: Vec<DistinctItem>,
+    /// Distinct RTP media endpoints (the chips in the "Media IP(s)"
+    /// filter section) — the A leg's and the B leg's addresses in one
+    /// list.
+    pub media_ips: Vec<DistinctItem>,
     /// Distinct termination-reason texts (chips in the "Reason(s)"
     /// filter section).
     pub reasons: Vec<DistinctItem>,
@@ -196,6 +200,7 @@ impl DistinctView {
         d: cdr::DistinctValues,
         selected_src_ips: &[String],
         selected_dst_ips: &[String],
+        selected_media_ips: &[String],
         selected_sip_codes: &[u16],
         selected_sensor_ids: &[u16],
         selected_reasons: &[String],
@@ -219,6 +224,14 @@ impl DistinctView {
             .map(|v| DistinctItem {
                 value: v.to_dotted_decimal(),
                 is_checked: selected_dst_ips.contains(&v.to_dotted_decimal()),
+            })
+            .collect();
+        let media_ips: Vec<DistinctItem> = d
+            .media_ips
+            .iter()
+            .map(|v| DistinctItem {
+                value: v.to_dotted_decimal(),
+                is_checked: selected_media_ips.contains(&v.to_dotted_decimal()),
             })
             .collect();
         let sip_codes: Vec<DistinctItem> = d
@@ -253,6 +266,7 @@ impl DistinctView {
             .collect();
         let total_selected = src_ips.iter().filter(|i| i.is_checked).count()
             + dst_ips.iter().filter(|i| i.is_checked).count()
+            + media_ips.iter().filter(|i| i.is_checked).count()
             + sip_codes.iter().filter(|i| i.is_checked).count()
             + sensor_ids.iter().filter(|i| i.is_checked).count()
             + reasons.iter().filter(|i| i.is_checked).count();
@@ -261,6 +275,7 @@ impl DistinctView {
             sensor_ids,
             src_ips,
             dst_ips,
+            media_ips,
             reasons,
             total_selected,
         }
@@ -277,6 +292,8 @@ pub struct FiltersView {
     pub src_ip: String,
     /// Comma-separated input shown in the form.
     pub dst_ip: String,
+    /// Comma-separated RTP media IPs shown in the form.
+    pub media_ip: String,
     /// Comma-separated input shown in the form.
     pub sip_code_str: String,
     pub mos_min_str: String,
@@ -302,6 +319,8 @@ pub struct FiltersView {
     /// Resolved display strings for the multi-select summary headers.
     pub src_ip_display: String,
     pub dst_ip_display: String,
+    /// Resolved display string for the media-IP filter.
+    pub media_ip_display: String,
     pub sip_code_display: String,
     pub id_sensor_display: String,
     /// Resolved display string for the termination-reason filter.
@@ -322,6 +341,7 @@ impl FiltersView {
         let yesterday = now.date_naive().pred_opt().unwrap();
         let src_ip = f.src_ip.clone().unwrap_or_default();
         let dst_ip = f.dst_ip.clone().unwrap_or_default();
+        let media_ip = f.media_ip.clone().unwrap_or_default();
         let sip_code = f.sip_code.clone().unwrap_or_default();
         let id_sensor = f.id_sensor.clone().unwrap_or_default();
         let reason = f.reason.clone().unwrap_or_default();
@@ -339,10 +359,12 @@ impl FiltersView {
             called: f.called.clone().unwrap_or_default(),
             src_ip_display: if src_ip.is_empty() { "any".into() } else { src_ip.clone() },
             dst_ip_display: if dst_ip.is_empty() { "any".into() } else { dst_ip.clone() },
+            media_ip_display: if media_ip.is_empty() { "any".into() } else { media_ip.clone() },
             sip_code_display: if sip_code.is_empty() { "any".into() } else { sip_code.clone() },
             id_sensor_display: if id_sensor.is_empty() { "any".into() } else { id_sensor.clone() },
             src_ip,
             dst_ip,
+            media_ip,
             sip_code_str: sip_code,
             mos_min_str: f
                 .mos_min
@@ -401,6 +423,9 @@ impl FiltersView {
         }
         if !self.dst_ip.is_empty() {
             parts.push(("dst_ip".into(), self.dst_ip.clone()));
+        }
+        if !self.media_ip.is_empty() {
+            parts.push(("media_ip".into(), self.media_ip.clone()));
         }
         if !self.sip_code_str.is_empty() {
             parts.push(("sip_code".into(), self.sip_code_str.clone()));
@@ -521,6 +546,7 @@ pub async fn cdr_list(
         distinct_result?,
         &normalized.src_ips,
         &normalized.dst_ips,
+        &normalized.media_ips,
         &normalized.sip_codes,
         &normalized.sensor_ids,
         &normalized.reason_patterns,
@@ -4081,6 +4107,10 @@ pub(crate) fn build_filters(q: &SingleParams, params: &QueryParams) -> CdrFilter
         // multi-value field into a single canonical comma-joined string.
         src_ip: merge_csv(params.all("src_ip")).filter(|s| !s.is_empty()),
         dst_ip: merge_csv(params.all("dst_ip")).filter(|s| !s.is_empty()),
+        // The RTP media endpoints — the hosts that actually carried
+        // the audio, which in a proxied call are not the hosts that
+        // carried the signalling.
+        media_ip: merge_csv(params.all("media_ip")).filter(|s| !s.is_empty()),
         sip_code: merge_csv(params.all("sip_code")).filter(|s| !s.is_empty()),
         mos_min: parse_opt(q.mos_min.as_deref()),
         mos_max: parse_opt(q.mos_max.as_deref()),
@@ -5390,6 +5420,62 @@ mod reason_filter_tests {
         assert_eq!(params.first("reason_cause").as_deref(), Some("17"));
     }
 
+    /// The media-IP filter travels with the export query, so the CSV
+    /// export and the "zip of all matching" button apply the same
+    /// filter as the page — otherwise the operator would scope the
+    /// list and then download everything.
+    #[test]
+    fn export_query_carries_the_media_ip_filter() {
+        let mut raw = crate::cdr::CdrFilters::default();
+        raw.media_ip = Some("10.0.0.1,10.0.0.2".into());
+        let view = FiltersView::from(&raw, chrono::FixedOffset::east_opt(0).unwrap(), true);
+        let qs = view.export_query();
+        // `url_encode` percent-encodes every non-alphanumeric byte,
+        // `_` and `.` included — the key and the value still decode
+        // back to what the operator typed.
+        assert!(qs.contains("media%5Fip="), "qs = {qs}");
+        let params = parse_query_params(&qs);
+        assert_eq!(
+            params.first("media_ip").as_deref(),
+            Some("10.0.0.1,10.0.0.2")
+        );
+    }
+
+    /// The media-IP chip lights up when the operator picked that
+    /// address — the same rule the other chip groups follow, so the
+    /// form shows what is actually filtered on.
+    #[test]
+    fn the_media_chip_is_checked_when_its_ip_is_selected() {
+        let d = crate::cdr::DistinctValues {
+            sip_codes: vec![],
+            sensor_ids: vec![],
+            src_ips: vec![],
+            dst_ips: vec![],
+            media_ips: vec![
+                crate::cdr::ip::IpAddr::V4(0x0A00_0001),
+                crate::cdr::ip::IpAddr::V4(0x0A00_0002),
+            ],
+            reasons: vec![],
+        };
+        let selected = vec!["10.0.0.2".to_string()];
+        let view = DistinctView::from(
+            d,
+            &[],
+            &[],
+            &selected,
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(view.media_ips.len(), 2);
+        assert_eq!(view.media_ips[0].value, "10.0.0.1");
+        assert!(!view.media_ips[0].is_checked);
+        assert_eq!(view.media_ips[1].value, "10.0.0.2");
+        assert!(view.media_ips[1].is_checked);
+        // The header badge counts the checked chips.
+        assert_eq!(view.total_selected, 1);
+    }
+
     /// The filter panel reports whether the live schema can actually
     /// resolve reasons — the UI greys the inputs out otherwise.
     #[test]
@@ -5673,5 +5759,160 @@ mod media_panel_tests {
         // The band must no longer be a fixed pixel constant: the layout
         // is solved from the canvas height instead.
         assert!(!js.contains("const SPEC_BAND_PX"));
+    }
+}
+
+#[cfg(test)]
+mod list_render_tests {
+    //! The list page is the screen an operator looks at all day, so a
+    //! broken template must never reach it. These tests render the
+    //! real template with one fake row and check what the media
+    //! column and the media-IP filter put on the page.
+
+    use super::*;
+    use crate::cdr::{CdrSummary, RtpLeg};
+
+    /// One CDR row with the media endpoints of a proxied call: the
+    /// signalling goes 10.0.0.1 → 10.0.0.2, the audio goes
+    /// 192.168.5.10 → 192.168.5.11.
+    fn mk_summary() -> CdrSummary {
+        let calldate_utc = chrono::NaiveDate::from_ymd_opt(2026, 9, 25)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let mut rtp_a = RtpLeg::default();
+        rtp_a.src_ip_str = "192.168.5.10".into();
+        rtp_a.dst_ip_str = "192.168.5.11".into();
+        let mut rtp_b = RtpLeg::default();
+        rtp_b.src_ip_str = "192.168.5.11".into();
+        rtp_b.dst_ip_str = "192.168.5.10".into();
+        CdrSummary {
+            id: 1,
+            calldate: chrono::Utc.from_utc_datetime(&calldate_utc).with_timezone(&utc),
+            callend: chrono::Utc
+                .from_utc_datetime(&(calldate_utc + chrono::Duration::seconds(42)))
+                .with_timezone(&utc),
+            duration: Some(42),
+            connect_duration: None,
+            caller: Some("+15551234567".into()),
+            callername: None,
+            called: Some("+15559876543".into()),
+            src_ip_str: "10.0.0.1".into(),
+            dst_ip_str: "10.0.0.2".into(),
+            src_port_str: "5060".into(),
+            dst_port_str: "5061".into(),
+            last_sip_response_num: Some(200),
+            mos_str: "4.2".into(),
+            a_lost: Some(0),
+            b_lost: Some(2),
+            id_sensor: Some(1),
+            reason: String::new(),
+            reason_title: String::new(),
+            reason_q850_text: String::new(),
+            reason_sip_text: String::new(),
+            reason_q850_cause: None,
+            reason_sip_cause: None,
+            rtp_a,
+            rtp_b,
+        }
+    }
+
+    fn render(rows: Vec<CdrSummary>, filters: FiltersView, distinct: DistinctView) -> String {
+        let flags = vec![false; rows.len()];
+        let tmpl = CdrListTemplate {
+            base_path: String::new(),
+            user: None,
+            cdrs: rows,
+            page: 1,
+            page_size: 50,
+            has_more: false,
+            has_prev: false,
+            filters,
+            distinct,
+            export_url: String::new(),
+            pcap_zip_all_url: String::new(),
+            next_url: String::new(),
+            prev_url: String::new(),
+            day_label: "today".into(),
+            tz_offset_secs: 0,
+            tz_default_secs: 0,
+            tz_options_html: String::new(),
+            selected_cdr_ids: vec![],
+            selected_flags: flags,
+            selected_count: 0,
+        };
+        tmpl.render().expect("the list template must render")
+    }
+
+    /// The media column shows the two RTP endpoints — the hosts that
+    /// actually carried the audio, which are not the hosts that
+    /// carried the signalling.
+    #[test]
+    fn the_media_column_shows_both_rtp_endpoints() {
+        let html = render(
+            vec![mk_summary()],
+            FiltersView::default(),
+            DistinctView::default(),
+        );
+        assert!(
+            html.contains("192.168.5.10 &rarr; 192.168.5.11"),
+            "got: {html}"
+        );
+    }
+
+    /// A call VoIPmonitor recorded no RTP for (a failed call, a
+    /// rejected INVITE) has no media endpoints — the cell stays
+    /// empty rather than showing a dangling arrow.
+    #[test]
+    fn a_call_without_media_has_no_media_cell() {
+        let mut s = mk_summary();
+        s.rtp_a.src_ip_str = String::new();
+        s.rtp_b.src_ip_str = String::new();
+        let html = render(
+            vec![s],
+            FiltersView::default(),
+            DistinctView::default(),
+        );
+        assert!(!html.contains("&rarr;"), "got: {html}");
+    }
+
+    /// The media-IP filter is in the form: a text input for a custom
+    /// address plus the chips of the addresses seen in the last week.
+    #[test]
+    fn the_media_filter_is_in_the_form() {
+        let mut filters = FiltersView::default();
+        filters.media_ip = "192.168.5.10".into();
+        let mut distinct = DistinctView::default();
+        distinct.media_ips = vec![DistinctItem {
+            value: "192.168.5.10".into(),
+            is_checked: true,
+        }];
+        let html = render(
+            vec![mk_summary()],
+            filters,
+            distinct,
+        );
+        assert!(html.contains("name=\"media_ip\""), "got: {html}");
+        assert!(html.contains("value=\"192.168.5.10\""), "got: {html}");
+    }
+
+    /// The empty-state row must span exactly as many columns as the
+    /// header has. Adding a column without touching the colspan
+    /// leaves the "no CDRs" row narrower than the table.
+    #[test]
+    fn the_empty_row_spans_every_column() {
+        let html = render(vec![], FiltersView::default(), DistinctView::default());
+        let head = html
+            .split("<thead>")
+            .nth(1)
+            .and_then(|s| s.split("</thead>").next())
+            .expect("the list table has a header");
+        let columns = head.matches("<th").count();
+        assert!(columns > 0, "no header cells found in: {html}");
+        assert!(
+            html.contains(&format!("colspan=\"{columns}\"")),
+            "the empty row must span {columns} columns; got: {html}"
+        );
     }
 }

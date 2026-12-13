@@ -749,6 +749,17 @@ pub struct CdrFilters {
     pub src_ip: Option<String>,
     /// Callee-side IPs (matches `sipcalledip`). Comma-separated in the form.
     pub dst_ip: Option<String>,
+    /// RTP media IPs — the addresses the media actually flowed
+    /// between (`cdr.a_saddr` / `cdr.b_saddr`). Comma-separated in
+    /// the form.
+    ///
+    /// Unlike `src_ip` / `dst_ip` — the SIP *signalling* addresses —
+    /// these are the hosts that carried the audio, and in a proxied
+    /// or relayed call they are a completely different pair: the
+    /// signalling goes PBX → SBC while the media goes phone →
+    /// phone. A call matches when *either* leg's media address is one
+    /// of the selected ones.
+    pub media_ip: Option<String>,
     /// SIP response codes. Comma-separated in the form.
     pub sip_code: Option<String>,
     /// Sensor IDs. Comma-separated in the form.
@@ -824,6 +835,7 @@ impl CdrFilters {
                 .collect(),
             src_ips: parse_ip_list(self.src_ip.as_deref()),
             dst_ips: parse_ip_list(self.dst_ip.as_deref()),
+            media_ips: parse_ip_list(self.media_ip.as_deref()),
             sip_codes: parse_u16_list(self.sip_code.as_deref()),
             sensor_ids: parse_u16_list(self.id_sensor.as_deref()),
             // Termination reason: free-text patterns (substring,
@@ -934,6 +946,7 @@ mod in_clause_tests {
             called_in,
             src_ips: vec![],
             dst_ips: vec![],
+            media_ips: vec![],
             sip_codes: vec![],
             sensor_ids: vec![],
             reason_patterns: vec![],
@@ -1064,6 +1077,72 @@ mod in_clause_tests {
         let (sql, _) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
         assert!(sql.contains("sipcallerip IN (INET_ATON(?)"));
         assert!(sql.contains("sipcalledip IN (INET_ATON(?)"));
+    }
+
+    /// The media (RTP) endpoints are a pair — the A leg's source
+    /// address and the B leg's — and a call matches when *either* side
+    /// is one of the selected addresses: the operator is asking
+    /// "which calls had media with this host", not "which calls had
+    /// media *from* this host in one direction".
+    ///
+    /// Both sides carry their own placeholders, so the values are
+    /// bound twice — once per side. Binding them once would leave
+    /// two placeholders without a value and the query would fail at
+    /// execute time.
+    #[test]
+    fn the_media_ip_filter_matches_either_leg() {
+        let mut f = f(vec![], vec![]);
+        f.media_ips = vec!["10.0.0.1".into(), "10.0.0.2".into()];
+        let (sql, binds) =
+            f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert_eq!(
+            sql,
+            "WHERE (cdr.a_saddr IN (INET_ATON(?),INET_ATON(?)) \
+             OR cdr.b_saddr IN (INET_ATON(?),INET_ATON(?)))"
+        );
+        let got: Vec<String> = binds
+            .into_iter()
+            .map(|b| match b {
+                FilterBind::Str(s) => s,
+                _ => panic!("expected Str bind for the media IP filter"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec!["10.0.0.1", "10.0.0.2", "10.0.0.1", "10.0.0.2"]
+        );
+    }
+
+    /// The media endpoints live in the same column shape as the
+    /// signalling addresses, so they must use the same INET function
+    /// — `INET_ATON` for the legacy `INT UNSIGNED` shape,
+    /// `INET6_ATON` for `VARBINARY(16)`. A mismatch would compare a
+    /// u32 against a 16-byte binary and silently match nothing.
+    #[test]
+    fn media_ips_use_the_same_inet_function_as_the_signalling_ips() {
+        let mut f = f(vec![], vec![]);
+        f.media_ips = vec!["10.0.0.1".into()];
+        let (sql, _) = f.to_where(IpColumnShape::Varbinary, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert!(sql.contains("cdr.a_saddr IN (INET6_ATON(?)"), "got: {sql}");
+        assert!(sql.contains("cdr.b_saddr IN (INET6_ATON(?)"), "got: {sql}");
+        let (sql, _) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert!(sql.contains("cdr.a_saddr IN (INET_ATON(?)"), "got: {sql}");
+        assert!(sql.contains("cdr.b_saddr IN (INET_ATON(?)"), "got: {sql}");
+    }
+
+    /// A comma-separated media IP list from the form becomes a
+    /// multi-value filter; empty entries are dropped.
+    #[test]
+    fn a_comma_separated_media_ip_becomes_a_multi_value_filter() {
+        let mut raw = CdrFilters::default();
+        raw.media_ip = Some("10.0.0.1, 10.0.0.2 ,".into());
+        let normalized = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert_eq!(normalized.media_ips, vec!["10.0.0.1", "10.0.0.2"]);
+        // And no filter at all means no clause.
+        let mut raw = CdrFilters::default();
+        raw.media_ip = None;
+        let normalized = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert!(normalized.media_ips.is_empty());
     }
 
     /// Comma-separated caller input from the form (`?caller=145,165,167`)
@@ -1400,6 +1479,11 @@ pub struct NormalizedFilters {
     pub src_ips: Vec<String>,
     /// Same idea as `src_ips`, for the callee side.
     pub dst_ips: Vec<String>,
+    /// RTP media endpoints (`cdr.a_saddr` / `cdr.b_saddr`) as raw
+    /// strings — same shape as `src_ips`, for the same reason (the
+    /// conversion to the column's native type happens in SQL). A call
+    /// matches when either leg's media address is one of these.
+    pub media_ips: Vec<String>,
     pub sip_codes: Vec<u16>,
     pub sensor_ids: Vec<u16>,
     /// Termination-reason text patterns. Each one is matched as a
@@ -1552,6 +1636,29 @@ impl NormalizedFilters {
             parts.push(format!("sipcalledip IN ({expr})"));
             for v in &self.dst_ips {
                 binds.push(FilterBind::Str(v.clone()));
+            }
+        }
+        if !self.media_ips.is_empty() {
+            // The media endpoints are a pair: the A leg's RTP source
+            // and the B leg's. A call matches when EITHER side is one
+            // of the selected addresses — the operator is asking
+            // "which calls had media with this host", not "which
+            // calls had media *from* this host in one direction".
+            //
+            // Both sides carry their own placeholders, so the values
+            // are bound twice — once per side.
+            let fn_name = shape.inet_function();
+            let expr = (0..self.media_ips.len())
+                .map(|_| format!("{}(?)", fn_name))
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!(
+                "(cdr.a_saddr IN ({expr}) OR cdr.b_saddr IN ({expr}))"
+            ));
+            for _ in 0..2 {
+                for v in &self.media_ips {
+                    binds.push(FilterBind::Str(v.clone()));
+                }
             }
         }
         if !self.sip_codes.is_empty() {
@@ -2903,7 +3010,8 @@ mod reason_tests {
     fn filters_with_reason(
         patterns: Vec<&str>,
         causes: Vec<i32>,
-    ) -> NormalizedFilters {        NormalizedFilters {
+    ) -> NormalizedFilters {
+        NormalizedFilters {
             from: None,
             to: None,
             caller: None,
@@ -2912,6 +3020,7 @@ mod reason_tests {
             called_in: vec![],
             src_ips: vec![],
             dst_ips: vec![],
+            media_ips: vec![],
             sip_codes: vec![],
             sensor_ids: vec![],
             reason_patterns: patterns.into_iter().map(String::from).collect(),
@@ -3315,6 +3424,9 @@ pub struct DistinctValues {
     pub sensor_ids: Vec<u16>,
     pub src_ips: Vec<IpAddr>,
     pub dst_ips: Vec<IpAddr>,
+    /// Distinct RTP media endpoints observed in the window — the A
+    /// leg's and the B leg's addresses merged into one list.
+    pub media_ips: Vec<IpAddr>,
     /// Distinct termination-reason texts observed in the window (e.g.
     /// "Normal clearing", "User busy"). Empty when the live schema
     /// has no reason columns.
@@ -3400,6 +3512,43 @@ pub async fn distinct_values(
     .fetch_all(pool)
     .await?;
 
+    // The RTP endpoints of the calls in the window — the A leg's
+    // source address and the B leg's, merged into one list. The
+    // operator picks a media IP from a single list of chips, not from
+    // two lists, because "which calls had media with this host" is
+    // one question, not two.
+    let a_media_ips: Vec<IpAddr> = sqlx::query_scalar(
+        "SELECT DISTINCT a_saddr FROM cdr \
+          WHERE calldate >= ? AND a_saddr IS NOT NULL \
+          ORDER BY a_saddr DESC LIMIT ?",
+    )
+    .bind(since)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    let b_media_ips: Vec<IpAddr> = sqlx::query_scalar(
+        "SELECT DISTINCT b_saddr FROM cdr \
+          WHERE calldate >= ? AND b_saddr IS NOT NULL \
+          ORDER BY b_saddr DESC LIMIT ?",
+    )
+    .bind(since)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    let mut media_ips: Vec<IpAddr> = Vec::new();
+    for ip in a_media_ips.into_iter().chain(b_media_ips) {
+        if !media_ips.contains(&ip) {
+            media_ips.push(ip);
+        }
+    }
+    // Sorted by the textual form so the chip order is stable across
+    // reloads (the two queries above return the raw column values,
+    // whose order depends on the storage shape).
+    media_ips.sort_by_key(|ip| ip.to_dotted_decimal());
+    media_ips.truncate(limit as usize);
+
     // Termination reasons — only when the live schema carries the
     // `cdr_reason` lookup table. This one is a convenience (the
     // chips in the filter panel), so a failure must not break the
@@ -3433,6 +3582,7 @@ pub async fn distinct_values(
         sensor_ids,
         src_ips,
         dst_ips,
+        media_ips,
         reasons,
     })
 }

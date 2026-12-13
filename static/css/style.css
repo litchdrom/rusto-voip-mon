@@ -208,6 +208,17 @@ table.cdrs input[type="checkbox"] {
   cursor: pointer;
 }
 
+/* Media (RTP) endpoint column — the hosts that actually carried the
+   audio. Two addresses plus an arrow, so the cell is kept on one line
+   and a notch smaller than the rest of the row; in a proxied call
+   these are the addresses that matter, and the signalling ones next
+   to them are not. */
+table.cdrs td.media,
+table.cdrs th.media {
+  white-space: nowrap;
+  font-size: 12px;
+}
+
 /* Termination-reason cell. The reason text can be long ("Call
    forwarded, not answered"), so it is clamped to a single line and
    truncated with an ellipsis; the full text stays available in the
