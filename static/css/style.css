@@ -528,6 +528,18 @@ table.sip-timeline .hop-none {
   color: var(--fg-muted);
   font-weight: 400;
 }
+/* The timestamp is a fixed-width string -- let it hug its content
+   instead of soaking up the table's spare width -- and keep the
+   direction arrow in a narrow column, so the eye lands on the hop,
+   the method and the code. */
+table.sip-timeline .ts {
+  white-space: nowrap;
+  width: 1%;
+}
+table.sip-timeline .dir-cell {
+  width: 1%;
+  text-align: center;
+}
 .sip-method {
   display: inline-block;
   padding: 1px 6px;
@@ -777,7 +789,7 @@ table.rtp-audio th {
   font-weight: 600;
 }
 .seq-svg .seq-rtp-endpoints {
-  font-size: 9px;
+  font-size: 10px;
   font-family: ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
   color: var(--fg-muted);
 }

@@ -1452,7 +1452,12 @@ fn render_audio_players(
 const SEQ_TIME_W: f64 = 56.0;
 const SEQ_COL_W: f64 = 152.0;
 const SEQ_PAD: f64 = 12.0;
-const SEQ_ROW_H: f64 = 34.0;
+/// The height of one message row. It has to fit three lines of text:
+/// the label above the arrow, the arrow itself and — on the RTP
+/// rows — the media endpoint line below it. At 34 px the endpoint
+/// line of one row sat 2 px from the label of the next one and the
+/// band read as a wall of text.
+const SEQ_ROW_H: f64 = 40.0;
 const SEQ_HEAD_H: f64 = 74.0;
 const SEQ_FOOT_H: f64 = 74.0;
 
@@ -1864,25 +1869,36 @@ fn rtp_arrows(
     };
     let a_count = count(a_pkts);
     let b_count = count(b_pkts);
+    // The peer letter when the endpoint is one of the diagram's
+    // actors, the address otherwise. A media-only middleware never
+    // signs SIP, so it has no letter and has to show its address.
+    let peer = |ip: &str| -> String {
+        match actor_idx(ip) {
+            Some(i) => ((b'A' + i as u8) as char).to_string(),
+            None => ip.to_string(),
+        }
+    };
     let mk = |src: &str, dst: &str, cnt: &str, is_out: bool| -> SeqArrow {
         let (x1, x2) = match (actor_idx(src), actor_idx(dst)) {
             (Some(s), Some(d)) => (seq_actor_x(s), seq_actor_x(d)),
             // An endpoint that is not one of the actors still gets an
-            // arrow — across the whole diagram, as before.
+            // arrow -- across the whole diagram, as before.
             _ => (seq_actor_x(0), seq_actor_x(n_actors.saturating_sub(1))),
         };
+        let src_peer = peer(src);
+        let dst_peer = peer(dst);
         SeqArrow {
             time: time_label.to_string(),
             parts: vec![
                 (codec.clone(), "seq-rtp-codec"),
                 (format!(" {cnt}"), "seq-rtp-count"),
             ],
-            sub: Some(format!("{src} \u{2192} {dst}")),
+            sub: Some(format!("media {src_peer} \u{2192} {dst_peer}")),
             x1,
             x2,
             dir: if is_out { "out" } else { "in" },
             title: format!(
-                "RTP {dir}: {src} \u{2192} {dst} ({codec}, {cnt})",
+                "RTP {dir} {src_peer} \u{2192} {dst_peer}: {src} \u{2192} {dst} ({codec}, {cnt})",
                 dir = if is_out { "outgoing" } else { "incoming" }
             ),
             tint: true,
@@ -3563,13 +3579,21 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
         let toggle_html = if m.content.trim().is_empty() {
             String::new()
         } else {
+            // The content type is often empty in VoIPmonitor's rows;
+            // "raw SIP body (, 117 bytes)" reads like a bug, so the
+            // type is only named when it is known.
+            let bytes = m.content.len();
+            let body_label = if m.content_type.trim().is_empty() {
+                format!("raw SIP body ({bytes} bytes)")
+            } else {
+                format!("raw SIP body ({content_type}, {bytes} bytes)")
+            };
             format!(
                 "<button type=\"button\" class=\"sip-body-toggle\" \
                          aria-expanded=\"false\" \
                          onclick=\"toggleSipBody(this)\">\
-                   raw SIP body ({content_type}, {bytes} bytes)\
+                   {body_label}\
                  </button>",
-                bytes = m.content.len(),
             )
         };
         let body_html = if m.content.trim().is_empty() {
@@ -3585,6 +3609,17 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
         // The hop -- which peers this message went between, in the
         // same A / B / C letters the call-flow diagram above uses.
         // Empty when one of the ends is not one of the actors.
+        // A response row carries no method. Rendering the pill anyway
+        // draws an empty rounded box -- it reads like a rendering
+        // glitch -- so the cell stays empty for those rows.
+        let method_cell = if m.method.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<span class=\"sip-method {method_class}\">{method}</span>",
+                method = html_escape(&m.method),
+            )
+        };
         let hop = actors.hop(&m.src_ip_str, &m.dst_ip_str);
         let (hop_class, hop_display) = if hop.is_empty() {
             (" hop-none", "\u{2014}".to_string())
@@ -3593,16 +3628,16 @@ fn render_sip_timeline(messages: &[cdr::SipMessage]) -> String {
         };
         out.push_str(&format!(
             "<tr class=\"sip-row\">\
-               <td class=\"num small\">{ts}</td>\
-               <td class=\"num {dir_class}\">{dir_arrow}</td>\
+               <td class=\"num small ts\">{ts}</td>\
+               <td class=\"num {dir_class} dir-cell\">{dir_arrow}</td>\
                <td class=\"hop{hop_class}\" title=\"{hop_title}\">{hop_display}</td>\
-               <td><span class=\"sip-method {method_class}\">{method}</span></td>\
+               <td>{method_cell}</td>\
                <td class=\"num {code_class}\" title=\"{resp_text}\">{resp_display}</td>\
                <td>{from}<br><span class=\"muted small\">{src}</span></td>\
                <td>{to}<br><span class=\"muted small\">{dst}</span></td>\
                <td>{toggle_html}</td>\
              </tr>{body_html}",
-            method = html_escape(&m.method),
+            method_cell = method_cell,
             hop_title = format!("{src} \u{2192} {dst}"),
         ));
     }
@@ -4594,6 +4629,66 @@ mod sip_render_tests {
         assert!(
             html.contains("A \u{2192} B \u{b7}"),
             "the arrow tooltip must name the hop; got:\n{html}"
+        );
+    }
+
+    #[test]
+    fn a_response_row_has_no_method_pill() {
+        // A response row carries no method. Rendering the pill anyway
+        // draws an empty rounded box in the METHOD column, which reads
+        // like a rendering glitch.
+        let html = render_sip_timeline(&[mk_msg("", 180, 0.0)]);
+        assert!(
+            !html.contains("sip-method"),
+            "a response row must not draw a method pill; got:\n{html}"
+        );
+    }
+
+    #[test]
+    fn the_body_button_does_not_name_an_empty_content_type() {
+        // "raw SIP body (, 117 bytes)" reads like a bug -- VoIPmonitor
+        // leaves the content type empty on plenty of rows.
+        let mut m = mk_msg("INVITE", 0, 0.0);
+        m.content_type = String::new();
+        let html = render_sip_timeline(&[m]);
+        assert!(
+            !html.contains("(,"),
+            "an empty content type must not be named; got:\n{html}"
+        );
+        assert!(
+            html.contains("raw SIP body ("),
+            "the button must still name the body; got:\n{html}"
+        );
+    }
+
+    #[test]
+    fn the_rtp_row_names_its_peers_with_the_letter() {
+        // The actor boxes already carry the addresses, so the media
+        // line under the RTP arrow says "media A -> B" instead of
+        // repeating the same two IPs.
+        let mut invite = mk_msg("INVITE", 0, 0.0);
+        invite.src_ip_str = "10.101.1.1".into();
+        invite.dst_ip_str = "10.101.1.112".into();
+        let mut ok = mk_msg("", 200, 0.2);
+        ok.src_ip_str = "10.101.1.112".into();
+        ok.dst_ip_str = "10.101.1.1".into();
+        let mut ack = mk_msg("ACK", 0, 0.3);
+        ack.src_ip_str = "10.101.1.1".into();
+        ack.dst_ip_str = "10.101.1.112".into();
+        let html = render_sngrep_flow(
+            &[invite, ok, ack],
+            Some(6739),
+            Some("G.722".into()),
+            "10.101.1.1",
+            "10.101.1.112",
+            Some(6763),
+            Some("G.722".into()),
+            "10.101.1.112",
+            "10.101.1.1",
+        );
+        assert!(
+            html.contains("media A \u{2192} B"),
+            "the RTP row must name its peers; got:\n{html}"
         );
     }
 
