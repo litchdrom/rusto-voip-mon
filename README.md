@@ -500,9 +500,12 @@ docker-compose.yml  # example wiring against existing voipmonitor host
   - Multi-value termination-reason search on `GET /` (`?reason=…` text
     patterns, `?reason_cause=…` numeric Q.850 causes), carried by the CSV
     export and the batch downloads
+  - Call-audio playback for more than G.711 — G.722, G.729 and Opus are
+    decoded to PCM and served as WAV (`GET /cdr/:id/audio.wav`), with the
+    dynamic payload types (96-127) bound to their codec through the SDP's
+    `a=rtpmap:` line
 - **Next**
-  - Audio playback for codecs beyond G.711 (G.729 / Opus need a real
-    decoder and a container the browser can play)
+  - (nothing queued — pick the next item)
 - **Later**
   - Alerts, scheduled reports
 

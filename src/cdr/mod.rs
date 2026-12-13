@@ -2607,6 +2607,193 @@ pub fn parse_sdp_c_lines(body: &str) -> Vec<String> {
     out
 }
 
+/// One `a=rtpmap:` binding from an SDP body: which codec a payload
+/// type carries, and the clock the sender counts RTP timestamps in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtpmapEntry {
+    /// The payload type the binding applies to.
+    pub payload_type: u8,
+    /// The encoding name as the SDP spelled it, lower-cased
+    /// ("opus", "g729", "pcmu", …).
+    pub name: String,
+    /// The RTP clock rate the SDP declared, in Hz. `0` when the line
+    /// carried no rate we could read.
+    pub clock_rate: u32,
+}
+
+/// Parse the `a=rtpmap:` lines out of an SDP body.
+///
+/// `"a=rtpmap:96 opus/48000/2"` → `RtpmapEntry { payload_type: 96,
+/// name: "opus", clock_rate: 48000 }`.
+///
+/// Only the payload type, the encoding name and the clock rate are
+/// kept — the channel count and the codec-specific parameters (the
+/// `fmtp` line) don't change how the payload is decoded.
+///
+/// A later binding for the same payload type replaces the earlier one:
+/// in a dialog the answer is what took effect, and the answer comes
+/// last.
+pub fn parse_sdp_rtpmap(body: &str) -> Vec<RtpmapEntry> {
+    let mut out: Vec<RtpmapEntry> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("a=rtpmap:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(pt_str) = parts.next() else {
+            continue;
+        };
+        let Ok(payload_type) = pt_str.parse::<u8>() else {
+            continue;
+        };
+        let Some(encoding) = parts.next() else {
+            continue;
+        };
+        // "opus/48000/2" -> name, clock rate, (channels)
+        let mut fields = encoding.split('/');
+        let name = fields.next().unwrap_or("").trim().to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let clock_rate = fields
+            .next()
+            .and_then(|c| c.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        match out.iter_mut().find(|e| e.payload_type == payload_type) {
+            Some(existing) => {
+                existing.name = name;
+                existing.clock_rate = clock_rate;
+            }
+            None => out.push(RtpmapEntry {
+                payload_type,
+                name,
+                clock_rate,
+            }),
+        }
+    }
+    out
+}
+
+/// Collect the `a=rtpmap:` bindings of every SDP body in a list of
+/// SIP messages.
+///
+/// The SDP rides in the INVITE and in the answer, and the dynamic
+/// payload types (96-127) carry no codec of their own — this is
+/// where the app learns that, say, payload type 96 is Opus. Later
+/// messages win, because in a dialog the answer is the binding that
+/// took effect.
+pub fn collect_sdp_rtpmap(messages: &[SipMessage]) -> Vec<RtpmapEntry> {
+    let mut out: Vec<RtpmapEntry> = Vec::new();
+    for m in messages {
+        if m.content.is_empty() {
+            continue;
+        }
+        for entry in parse_sdp_rtpmap(&m.content) {
+            match out.iter_mut().find(|e| e.payload_type == entry.payload_type) {
+                Some(existing) => *existing = entry,
+                None => out.push(entry),
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod rtpmap_tests {
+    //! The SDP's `a=rtpmap:` lines are the only place a dynamic
+    //! payload type (96-127) names its codec — which is where Opus and
+    //! G.729 are usually carried. These tests pin the parsing rules.
+
+    use super::*;
+
+    const SDP: &str = "v=0\r\n\
+        o=- 1 1 IN IP4 10.1.2.3\r\n\
+        s=-\r\n\
+        c=IN IP4 10.1.2.3\r\n\
+        t=0 0\r\n\
+        m=audio 10000 RTP/AVP 96 8 0 101\r\n\
+        a=rtpmap:96 opus/48000/2\r\n\
+        a=fmtp:96 minptime=10;useinbandfec=1\r\n\
+        a=rtpmap:8 PCMA/8000\r\n\
+        a=rtpmap:0 PCMU/8000\r\n\
+        a=rtpmap:101 telephone-event/8000\r\n";
+
+    #[test]
+    fn every_rtpmap_line_becomes_a_binding() {
+        let bindings = parse_sdp_rtpmap(SDP);
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(bindings[0].payload_type, 96);
+        assert_eq!(bindings[0].name, "opus");
+        assert_eq!(bindings[0].clock_rate, 48000);
+        assert_eq!(bindings[1].payload_type, 8);
+        assert_eq!(bindings[1].name, "pcma");
+        assert_eq!(bindings[1].clock_rate, 8000);
+        assert_eq!(bindings[3].payload_type, 101);
+        assert_eq!(bindings[3].name, "telephone-event");
+    }
+
+    #[test]
+    fn the_fmtp_line_is_not_a_binding() {
+        // `a=fmtp:96 ...` carries the codec's parameters, not its
+        // name — it must not show up as a payload type of its own.
+        let bindings = parse_sdp_rtpmap(SDP);
+        assert!(!bindings.iter().any(|b| b.name == "fmtp"));
+    }
+
+    #[test]
+    fn a_later_binding_replaces_the_earlier_one() {
+        // The answer is what took effect, and the answer comes last.
+        let body = "a=rtpmap:96 opus/48000/2\r\na=rtpmap:96 PCMU/8000\r\n";
+        let bindings = parse_sdp_rtpmap(body);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].name, "pcmu");
+        assert_eq!(bindings[0].clock_rate, 8000);
+    }
+
+    #[test]
+    fn malformed_lines_are_ignored() {
+        let body = "a=rtpmap:\r\na=rtpmap:abc opus/48000\r\na=rtpmap:96\r\nnot sdp at all\r\n";
+        assert!(parse_sdp_rtpmap(body).is_empty());
+    }
+
+    #[test]
+    fn the_bindings_of_a_whole_dialog_are_collected() {
+        let invite = SipMessage {
+            id: 1,
+            calldate: chrono::NaiveDate::from_ymd_opt(2026, 10, 14)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+            method: "INVITE".into(),
+            response_num: 0,
+            response_text: String::new(),
+            from_num: String::new(),
+            to_num: String::new(),
+            src_ip_str: String::new(),
+            dst_ip_str: String::new(),
+            src_port: 0,
+            dst_port: 0,
+            direction: "out".into(),
+            content_type: String::new(),
+            content: format!("INVITE sip:b@example.com SIP/2.0\r\n\r\n{SDP}"),
+            cseq_num: None,
+            cseq_method: None,
+        };
+        let answer = SipMessage {
+            id: 2,
+            content: format!(
+                "SIP/2.0 200 OK\r\n\r\nm=audio 10000 RTP/AVP 96\r\na=rtpmap:96 opus/48000/2\r\n"
+            ),
+            ..invite.clone()
+        };
+        let bindings = collect_sdp_rtpmap(&[invite, answer]);
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(bindings[0].payload_type, 96);
+        assert_eq!(bindings[0].name, "opus");
+    }
+}
+
 /// Parse a SIP response status line into `(code, reason)`:
 /// `"SIP/2.0 200 OK\r\n..."` → `(200, "OK")`.
 /// Falls back to the `response_number` column (smallint in the schema)

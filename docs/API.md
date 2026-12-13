@@ -310,7 +310,8 @@ curl -fsS -b cookies.txt $HOST/cdr/3407244
 ### `GET /cdr/:id/audio.wav`
 
 Per-leg call audio as a WAV file, reconstructed from the on-disk pcap
-archive. `?leg=a` (caller) or `?leg=b` (callee).
+archive. `?leg=a` (caller), `?leg=b` (callee) or `?leg=both` (one
+stereo file, caller left / callee right).
 
 ```bash
 curl -fsS -H "Authorization: Bearer $TOKEN" \
@@ -323,23 +324,31 @@ that `GET /pcap/:cdr_id` already serves — not from
 VoIPmonitor install is configured to store RTP payloads in the
 database. The pcap is always there.
 
-Only G.711 is playable without a codec library:
-
 | Payload type | Codec | Result |
 |---|---|---|
 | 0 | PCMU (µ-law) | `audio/wav`, 8 kHz mono 16-bit PCM |
 | 8 | PCMA (A-law) | `audio/wav`, 8 kHz mono 16-bit PCM |
-| anything else | G.729, Opus, GSM, … | `404` — not decodable without a codec library |
+| 9 | G.722 | `audio/wav`, 16 kHz mono 16-bit PCM |
+| 18 | G.729 | `audio/wav`, 8 kHz mono 16-bit PCM |
+| 96-127 | whatever the SDP bound to it (usually Opus) | `audio/wav`, at that codec's own rate |
+| anything else | GSM, G.723.1, … | `404` — no decoder for that codec |
+
+The dynamic payload types (96-127) carry no codec of their own — the
+binding is in the SDP's `a=rtpmap:` line. The endpoint reads it from
+the SIP messages of the same pcap, and from the `sip_msg` table when
+the pcap archive no longer holds the SIP part (the two archives have
+separate retention).
 
 A `404` also means: the CDR doesn't exist, the pcap archive is gone
-or unreadable, the leg carries no G.711 media, or the leg's RTP
+or unreadable, the leg carries no decodable media, or the leg's RTP
 source address is unknown.
 
-The recording runs in **real time**: every packet is placed at its pcap
-arrival second and the gaps are filled with silence, so a pause in the
-stream stays a pause instead of being squeezed out. That keeps the
-playback in step with the media timeline — the second you hear is the
-second the playback marker points at.
+The recording runs on the **media clock**: every packet is placed at
+its RTP timestamp rather than at its pcap arrival second, so the
+network's jitter doesn't leave a click at every packet boundary — the
+silence you hear is the silence that was really in the call. It keeps
+the playback in step with the media timeline: the second you hear is
+the second the playback marker points at.
 
 Each leg is rendered against the **call's** first RTP packet, not
 against its own first packet. Both legs therefore share one time
@@ -348,8 +357,12 @@ preceded it, and playing the two legs together reproduces the call
 instead of two unrelated recordings. (The leading silence is capped at
 600 s so a corrupt timestamp cannot produce a gigantic file.)
 
-The CDR detail page renders one `<audio>` player per G.711 leg
-automatically; non-G.711 legs get no player at all.
+The two legs can be in different codecs and therefore at different
+rates — and a stereo file has one rate for both channels — so the
+lower-rate leg is resampled up to the higher one.
+
+The CDR detail page renders one `<audio>` player per decodable leg
+automatically; legs whose codec we cannot decode get no player at all.
 
 ### `GET /cdr/:id/rtp-chart.json`
 
@@ -382,13 +395,13 @@ The CDR detail page renders that chart as the **Media timeline** panel:
   the two streams can be compared directly. The rows are computed in
   the browser from each leg's own WAV (logarithmic frequency axis,
   100 Hz .. 4 kHz), so they cost the server nothing. Only the legs
-  with decodable G.711 audio get a row;
+  with decodable audio get a row;
 - a **bracket** under each row marks where that leg actually carried
   RTP, and a summary line spells the two spans out ("A RTP 0:09.3 ->
   0:14.5 (5.2 s) . B RTP 0:02.1 -> 0:15.1 (13.0 s)"). Without it there
   is no way to tell "this leg was silent here" from "this leg had no
   media at all here";
-- a **play / stop button** that plays every G.711 leg of the call at
+- a **play / stop button** that plays every decodable leg of the call at
   once, with a marker on the timeline showing the playback position of
   the running stream.
 

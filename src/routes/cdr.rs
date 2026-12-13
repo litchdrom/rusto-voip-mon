@@ -714,7 +714,7 @@ pub async fn cdr_detail(
     // has no `?tz_offset_secs=` (it can't, the form lives on the
     // list page), so we rely on the session cookie + env default.
     let (tz, _) = state.resolve_tz(&user, None);
-    let cdr = CdrSummary::from_row(cdr, tz, state.config.db_tz_offset_secs);
+    let mut cdr = CdrSummary::from_row(cdr, tz, state.config.db_tz_offset_secs);
 
     // Pull the optional extension tables in parallel — all three are tiny.
     let (next, branches, sip_messages) = tokio::join!(
@@ -809,6 +809,31 @@ pub async fn cdr_detail(
                 };
             }
         }
+    }
+
+    // The codec of a dynamic payload type (96-127) is named in the
+    // SDP, which rides in the SIP messages we just resolved. Opus and
+    // G.729 are usually carried on exactly those, so this is what
+    // turns "payload type 96" into "Opus".
+    let rtpmap = cdr::collect_sdp_rtpmap(&sip_messages);
+
+    // Fill in the codec name of a leg whose payload type is dynamic:
+    // VoIPmonitor's static table knows PT 0 and PT 8 but not what the
+    // SDP bound PT 96 to, and the RTP panel's "Codec" row would
+    // otherwise read as a dash.
+    fn codec_name_for(leg: &cdr::RtpLeg, rtpmap: &[cdr::RtpmapEntry]) -> Option<String> {
+        if !leg.codec_name.is_empty() {
+            return None;
+        }
+        let pt = leg.payload?;
+        let spec = cdr::wav::resolve_codec(pt as u8, rtpmap)?;
+        Some(spec.codec.label().to_string())
+    }
+    if let Some(name) = codec_name_for(&cdr.rtp_a, &rtpmap) {
+        cdr.rtp_a.codec_name = name;
+    }
+    if let Some(name) = codec_name_for(&cdr.rtp_b, &rtpmap) {
+        cdr.rtp_b.codec_name = name;
     }
 
     let static_fields = next.static_fields.as_ref();
@@ -1028,12 +1053,14 @@ function toggleSipBody(btn) {{
             id,
             &cdr.rtp_a,
             &cdr.rtp_b,
+            &rtpmap,
         ),
         rtp_chart_html = render_rtp_chart_panel(
             state.config.base_path.as_str(),
             id,
             &cdr.rtp_a,
             &cdr.rtp_b,
+            &rtpmap,
         ),
     );
     // Same no-store policy as cdr_list — see the comment there for the
@@ -1186,12 +1213,14 @@ pub async fn rtp_chart_json(
 /// always has the media, and the detail page already extracts that
 /// same merged SIP+RTP pcap for the SIP timeline and the RTP chart.
 ///
-/// Only G.711 µ-law (PT 0) and A-law (PT 8) are decodable without a
-/// codec library; anything else returns 404 and the UI shows no
-/// player for that leg. See `cdr::wav`.
+/// The codec comes from the payload type VoIPmonitor recorded and,
+/// for the dynamic payload types (96-127), from the SDP's `a=rtpmap:`
+/// line. G.711, G.722, G.729 and Opus are decodable; anything else
+/// returns 404 and the UI shows no player for that leg. See
+/// `cdr::wav`.
 ///
 /// 404 when: the CDR doesn't exist, the pcap can't be read, the leg
-/// has no G.711 media, or the leg's RTP source address is unknown.
+/// has no decodable media, or the leg's RTP source address is unknown.
 pub async fn cdr_audio_wav(
     State(state): State<crate::state::AppState>,
     _user: SessionUser,
@@ -1241,6 +1270,34 @@ pub async fn cdr_audio_wav(
 
     let packets = cdr::rtp_pcap::parse_rtp_packets_from_pcap(&pcap_bytes);
 
+    // Which codec a payload type carries is only knowable from the
+    // SDP when the payload type is dynamic (96-127) — and Opus and
+    // G.729 are usually carried on exactly those. The SDP rides in
+    // the SIP messages of the same pcap.
+    let sip_messages = cdr::sip_pcap::parse_sip_messages_from_pcap(&pcap_bytes, 500);
+    let mut rtpmap = cdr::collect_sdp_rtpmap(&sip_messages);
+    if rtpmap.is_empty() {
+        // The pcap archive holds the SIP and the RTP parts in separate
+        // files with separate retention, so a call whose SIP part is
+        // gone still has its media. The `sip_msg` table still has the
+        // SDP then, and with it the binding of the dynamic payload
+        // types.
+        match cdr::fetch_sip_messages(
+            &state.pool,
+            id,
+            row.sipcallerip,
+            500,
+            *state.ip_shape,
+        )
+        .await
+        {
+            Ok(messages) => rtpmap = cdr::collect_sdp_rtpmap(&messages),
+            Err(e) => {
+                tracing::debug!(cdr_id = id, error = ?e, "sip_msg fetch failed; static codecs only");
+            }
+        }
+    }
+
     // The call's time zero: the arrival time of the first RTP packet
     // of the whole call, whichever leg it belongs to. Both legs are
     // rendered against it, so they share one time origin — playing
@@ -1274,8 +1331,9 @@ pub async fn cdr_audio_wav(
         packets: &[cdr::rtp_pcap::RtpPacket],
         leg_src: Option<cdr::ip::IpAddr>,
         wanted_pt: Option<i32>,
+        rtpmap: &[cdr::RtpmapEntry],
         call_base_secs: f64,
-    ) -> Option<Vec<i16>> {
+    ) -> Option<(Vec<i16>, u32)> {
         let leg_src_str = leg_src.map(|ip| ip.to_dotted_decimal());
         let leg_packets: Vec<cdr::rtp_pcap::RtpPacket> = match &leg_src_str {
             Some(src) => packets
@@ -1286,72 +1344,66 @@ pub async fn cdr_audio_wav(
             None => packets.to_vec(),
         };
 
-        // If VoIPmonitor told us the payload type, use it. Otherwise
-        // sniff: whichever of PT 0 / PT 8 actually carries the most
-        // media wins.
+        // Which payload type carries the audio? VoIPmonitor recorded
+        // one; when it didn't, the leg's dominant payload type does —
+        // the one carrying the most bytes, counting only the types we
+        // can actually decode, so a stream of DTMF events or comfort
+        // noise is not mistaken for speech.
         let payload_type = match wanted_pt {
-            Some(pt) if cdr::wav::is_wav_capable(pt as u8) => pt as u8,
-            Some(_) => {
-                // VoIPmonitor recorded a codec we can't decode.
-                return None;
-            }
-            None => {
-                let mut pcmu = 0usize;
-                let mut pcma = 0usize;
-                for p in &leg_packets {
-                    match p.payload_type {
-                        cdr::wav::PT_PCMU => pcmu += p.payload.len(),
-                        cdr::wav::PT_PCMA => pcma += p.payload.len(),
-                        _ => {}
-                    }
-                }
-                if pcmu == 0 && pcma == 0 {
-                    return None;
-                }
-                if pcmu >= pcma {
-                    cdr::wav::PT_PCMU
-                } else {
-                    cdr::wav::PT_PCMA
-                }
-            }
+            Some(pt) => pt as u8,
+            None => cdr::wav::dominant_payload_type(&leg_packets, rtpmap)?,
         };
 
-        cdr::wav::encode_samples_from_rtp(&leg_packets, payload_type, call_base_secs)
+        // The codec behind the payload type: the static table for the
+        // well-known ones, the SDP's rtpmap for the dynamic ones.
+        let spec = cdr::wav::resolve_codec(payload_type, rtpmap)?;
+        let samples = cdr::wav::encode_samples_from_rtp(
+            &leg_packets,
+            payload_type,
+            &spec,
+            call_base_secs,
+        )?;
+        Some((samples, spec.output_rate))
     }
 
     let (body, filename) = match leg {
         "a" => {
-            let samples = render_leg(&packets, row.a_saddr, row.a_payload, call_base_secs)
-                .ok_or(AppError::NotFound)?;
+            let (samples, rate) =
+                render_leg(&packets, row.a_saddr, row.a_payload, &rtpmap, call_base_secs)
+                    .ok_or(AppError::NotFound)?;
             (
-                cdr::wav::write_wav(&samples, cdr::wav::G711_SAMPLE_RATE),
+                cdr::wav::write_wav(&samples, rate),
                 format!("cdr-{id}-leg-a.wav"),
             )
         }
         "b" => {
-            let samples = render_leg(&packets, row.b_saddr, row.b_payload, call_base_secs)
-                .ok_or(AppError::NotFound)?;
+            let (samples, rate) =
+                render_leg(&packets, row.b_saddr, row.b_payload, &rtpmap, call_base_secs)
+                    .ok_or(AppError::NotFound)?;
             (
-                cdr::wav::write_wav(&samples, cdr::wav::G711_SAMPLE_RATE),
+                cdr::wav::write_wav(&samples, rate),
                 format!("cdr-{id}-leg-b.wav"),
             )
         }
         // Both legs in one stereo file: A in the left channel, B in
         // the right. A leg with no decodable media is silent in its
-        // channel rather than missing from the file.
+        // channel rather than missing from the file. The two legs can
+        // be in different codecs and therefore at different rates —
+        // and a stereo file has one rate for both channels — so the
+        // lower-rate leg is resampled up.
         _ => {
-            let a = render_leg(&packets, row.a_saddr, row.a_payload, call_base_secs);
-            let b = render_leg(&packets, row.b_saddr, row.b_payload, call_base_secs);
+            let a = render_leg(&packets, row.a_saddr, row.a_payload, &rtpmap, call_base_secs);
+            let b = render_leg(&packets, row.b_saddr, row.b_payload, &rtpmap, call_base_secs);
             if a.is_none() && b.is_none() {
                 return Err(AppError::NotFound);
             }
-            let empty: Vec<i16> = Vec::new();
+            let (a_samples, a_rate) = a.unwrap_or_else(|| (Vec::new(), 8000));
+            let (b_samples, b_rate) = b.unwrap_or_else(|| (Vec::new(), 8000));
+            let rate = a_rate.max(b_rate);
+            let a_samples = cdr::wav::resample_to(&a_samples, a_rate, rate);
+            let b_samples = cdr::wav::resample_to(&b_samples, b_rate, rate);
             (
-                cdr::wav::write_wav_stereo(
-                    a.as_ref().unwrap_or(&empty),
-                    b.as_ref().unwrap_or(&empty),
-                    cdr::wav::G711_SAMPLE_RATE,
-                ),
+                cdr::wav::write_wav_stereo(&a_samples, &b_samples, rate),
                 format!("cdr-{id}-both-legs.wav"),
             )
         }
@@ -1375,22 +1427,30 @@ pub async fn cdr_audio_wav(
 
 /// Render the per-leg audio player row for the RTP statistics panel.
 ///
-/// Only legs whose codec VoIPmonitor recorded as G.711 (PT 0 / PT 8)
-/// get a player — everything else would be a button that always
-/// fails. The `<audio>` element hides itself via `onerror` if the
-/// endpoint turns out to have no decodable media.
+/// Only legs whose codec we can decode get a player — everything else
+/// would be a button that always fails. The codec behind a payload
+/// type is the static one for the well-known types and the SDP's
+/// `a=rtpmap:` binding for the dynamic ones (Opus and G.729 are
+/// usually carried on those). The `<audio>` element hides itself via
+/// `onerror` if the endpoint turns out to have no decodable media.
 fn render_audio_players(
     base_path: &str,
     cdr_id: u64,
     rtp_a: &cdr::RtpLeg,
     rtp_b: &cdr::RtpLeg,
+    rtpmap: &[cdr::RtpmapEntry],
 ) -> String {
-    fn player(base_path: &str, cdr_id: u64, leg: &str, pt: Option<i32>) -> String {
+    fn player(
+        base_path: &str,
+        cdr_id: u64,
+        leg: &str,
+        pt: Option<i32>,
+        rtpmap: &[cdr::RtpmapEntry],
+    ) -> String {
         let Some(pt) = pt else { return String::new() };
-        let pt = pt as u8;
-        if !cdr::wav::is_wav_capable(pt) {
+        let Some(spec) = cdr::wav::resolve_codec(pt as u8, rtpmap) else {
             return String::new();
-        }
+        };
         format!(
             "<div class=\"audio-cell\">\
                <audio controls preload=\"none\" \
@@ -1398,11 +1458,11 @@ fn render_audio_players(
                       onerror=\"this.closest('td').innerHTML=''\"></audio>\
                <small class=\"muted\">{codec} &middot; extracted from pcap</small>\
              </div>",
-            codec = cdr::wav::codec_label(pt),
+            codec = spec.codec.label(),
         )
     }
-    let a = player(base_path, cdr_id, "a", rtp_a.payload);
-    let b = player(base_path, cdr_id, "b", rtp_b.payload);
+    let a = player(base_path, cdr_id, "a", rtp_a.payload, rtpmap);
+    let b = player(base_path, cdr_id, "b", rtp_b.payload, rtpmap);
     if a.is_empty() && b.is_empty() {
         return String::new();
     }
@@ -2168,6 +2228,7 @@ fn render_rtp_stats(
     cdr_id: u64,
     rtp_a: &cdr::RtpLeg,
     rtp_b: &cdr::RtpLeg,
+    rtpmap: &[cdr::RtpmapEntry],
 ) -> String {
     fn dim_or_dash(v: &str) -> &str {
         if v.is_empty() { "<span class=\"muted\">—</span>" } else { v }
@@ -2287,12 +2348,15 @@ fn render_rtp_stats(
     // Call audio player, one per leg.
     //
     // The audio comes from the on-disk pcap (same extraction the SIP
-    // timeline and the RTP chart use), decoded from G.711 to WAV.
-    // Only G.711 legs can be played, so the row is omitted entirely
-    // for other codecs — no dead button. If the pcap turns out to
-    // hold no decodable media anyway, the endpoint 404s and the
-    // `onerror` handler hides the player.
-    out.push_str(&render_audio_players(base_path, cdr_id, rtp_a, rtp_b));
+    // timeline and the RTP chart use), decoded from the leg's codec
+    // into WAV. Only legs we can decode get a player — everything
+    // else would be a button that always fails, so the row is omitted
+    // entirely. If the pcap turns out to hold no decodable media
+    // anyway, the endpoint 404s and the `onerror` handler hides the
+    // player.
+    out.push_str(&render_audio_players(
+        base_path, cdr_id, rtp_a, rtp_b, rtpmap,
+    ));
     // Footnote: explain where these come from. Analysts often want
     // to know "is this real-time or stored?" before trusting the
     // numbers — they ARE real-time (VoIPmonitor stores them when the
@@ -3422,19 +3486,20 @@ fn render_rtp_chart_panel(
     cdr_id: u64,
     rtp_a: &cdr::RtpLeg,
     rtp_b: &cdr::RtpLeg,
+    rtpmap: &[cdr::RtpmapEntry],
 ) -> String {
     let js = MEDIA_TIMELINE_JS
         .replace("__CDR_ID__", &cdr_id.to_string())
         .replace("__BASE_PATH__", base_path);
-    // Only legs VoIPmonitor recorded as G.711 have decodable audio —
-    // everything else would be a player that always fails.
-    fn wav_leg(rtp: &cdr::RtpLeg) -> bool {
+    // Only legs whose codec we can decode have playable audio —
+    // everything else would be a control that always fails.
+    fn wav_leg(rtp: &cdr::RtpLeg, rtpmap: &[cdr::RtpmapEntry]) -> bool {
         rtp.payload
-            .map(|pt| cdr::wav::is_wav_capable(pt as u8))
+            .map(|pt| cdr::wav::resolve_codec(pt as u8, rtpmap).is_some())
             .unwrap_or(false)
     }
-    let has_a = wav_leg(rtp_a);
-    let has_b = wav_leg(rtp_b);
+    let has_a = wav_leg(rtp_a, rtpmap);
+    let has_b = wav_leg(rtp_b, rtpmap);
     // No playable leg at all -> hide the button instead of showing a
     // control that could only ever fail.
     let play_hidden = if has_a || has_b { "" } else { " hidden" };
@@ -4393,7 +4458,7 @@ mod sip_render_tests {
             payload: Some(0),
             ..leg_stub()
         };
-        let html = render_audio_players("/app", 42, &g711, &g711);
+        let html = render_audio_players("/app", 42, &g711, &g711, &[]);
         assert!(
             html.contains("/app/cdr/42/audio.wav?leg=a"),
             "got: {html}"
@@ -4403,14 +4468,14 @@ mod sip_render_tests {
             "got: {html}"
         );
         // And at the root the path is bare.
-        let html = render_audio_players("", 42, &g711, &g711);
+        let html = render_audio_players("", 42, &g711, &g711, &[]);
         assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
         assert!(!html.contains("//cdr/42"), "got: {html}");
     }
 
     #[test]
-    fn audio_player_only_renders_for_g711_legs() {
-        // A leg whose codec is not G.711 must get NO player -- a
+    fn audio_player_only_renders_for_decodable_legs() {
+        // A leg whose codec we cannot decode must get NO player -- a
         // button that can never work is worse than no button. The
         // endpoint returns 404 for those, so rendering one would
         // leave a dead control in the UI.
@@ -4418,24 +4483,60 @@ mod sip_render_tests {
             payload: Some(0), // PCMU
             ..leg_stub()
         };
-        let opus = cdr::RtpLeg {
-            payload: Some(111), // Opus
+        let gsm = cdr::RtpLeg {
+            payload: Some(3), // GSM — no decoder for it
             ..leg_stub()
         };
 
         // Both legs G.711 -> a player for each.
-        let html = render_audio_players("", 42, &g711, &g711);
+        let html = render_audio_players("", 42, &g711, &g711, &[]);
         assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
         assert!(html.contains("/cdr/42/audio.wav?leg=b"), "got: {html}");
 
         // One leg G.711, one not -> only the G.711 leg gets a player.
-        let html = render_audio_players("", 42, &g711, &opus);
+        let html = render_audio_players("", 42, &g711, &gsm, &[]);
         assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
         assert!(!html.contains("/cdr/42/audio.wav?leg=b"), "got: {html}");
 
-        // Neither leg G.711 -> no player row at all.
-        let html = render_audio_players("", 42, &opus, &opus);
+        // Neither leg decodable -> no player row at all.
+        let html = render_audio_players("", 42, &gsm, &gsm, &[]);
         assert_eq!(html, "", "no player row expected, got: {html}");
+    }
+
+    #[test]
+    fn a_dynamic_payload_type_gets_a_player_only_through_the_sdp() {
+        // Opus is nearly always carried on a dynamic payload type.
+        // The SDP is what says what that type is — without it there
+        // is no codec, and no player.
+        let opus = cdr::RtpLeg {
+            payload: Some(96),
+            ..leg_stub()
+        };
+        let rtpmap = vec![cdr::RtpmapEntry {
+            payload_type: 96,
+            name: "opus".to_string(),
+            clock_rate: 48000,
+        }];
+
+        // Without the SDP: no codec, no player.
+        assert_eq!(render_audio_players("", 42, &opus, &opus, &[]), "");
+
+        // With it: a player, labelled with the codec.
+        let html = render_audio_players("", 42, &opus, &opus, &rtpmap);
+        assert!(html.contains("/cdr/42/audio.wav?leg=a"), "got: {html}");
+        assert!(html.contains("Opus"), "the codec must be named; got: {html}");
+    }
+
+    #[test]
+    fn the_player_names_the_codec_it_decodes() {
+        // The label under the player tells the analyst what they are
+        // about to hear — G.729 and Opus sound very different.
+        let g729 = cdr::RtpLeg {
+            payload: Some(18),
+            ..leg_stub()
+        };
+        let html = render_audio_players("", 42, &g729, &g729, &[]);
+        assert!(html.contains("G.729"), "got: {html}");
     }
 
     #[test]
@@ -4448,7 +4549,7 @@ mod sip_render_tests {
             payload: Some(8), // PCMA
             ..leg_stub()
         };
-        let html = render_audio_players("", 7, &g711, &g711);
+        let html = render_audio_players("", 7, &g711, &g711, &[]);
         assert!(
             html.contains("onerror="),
             "the player must hide itself on a failed load; got: {html}"
@@ -5517,7 +5618,7 @@ mod media_panel_tests {
             payload: Some(0),
             ..Default::default()
         };
-        render_rtp_chart_panel("", 42, &a, &b)
+        render_rtp_chart_panel("", 42, &a, &b, &[])
     }
 
     /// The panel text is built with Rust `\` line continuations, which

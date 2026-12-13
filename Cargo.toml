@@ -89,6 +89,10 @@ etherparse = "0.21"
 # and `ring` is the crypto provider rustls needs. The default
 # `tls-native` feature is off on purpose — it would pull OpenSSL in.
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+# Audio codecs for the call recording. G.722, G.729 and Opus are
+# decoded to PCM so the WAV player works for more than G.711. Pure
+# Rust — no C toolchain on the target box.
+audio-codec = "0.4.14"
 
 [profile.release]
 opt-level = 3
