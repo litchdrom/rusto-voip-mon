@@ -137,11 +137,20 @@ impl TriggerState {
     }
 
     /// The firings as the dashboard renders them.
-    pub fn event_views(&self) -> Vec<TriggerEventView> {
+    ///
+    /// The timestamp is in the operator's timezone — the same zone as
+    /// every other time on the dashboard. A firing that was recorded in
+    /// UTC and shown in UTC sits next to a chart in local time and
+    /// reads as a different moment.
+    pub fn event_views(&self, tz: &chrono::FixedOffset) -> Vec<TriggerEventView> {
         self.events
             .iter()
             .map(|e| TriggerEventView {
-                at: e.at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                at: e
+                    .at
+                    .with_timezone(tz)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
                 rule: e.rule.clone(),
                 count: e.count,
                 threshold: e.threshold,
@@ -379,10 +388,36 @@ mod tests {
             threshold: 1,
             window_minutes: 5,
         });
-        let views = state.event_views();
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let views = state.event_views(&utc);
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].rule, "second");
         assert_eq!(views[1].rule, "first");
+    }
+
+    /// A firing is recorded in UTC, but the dashboard shows it in the
+    /// operator's zone — the same zone as every other time on the
+    /// page. A firing shown in UTC next to a chart in local time reads
+    /// as a different moment.
+    #[test]
+    fn a_firing_is_shown_in_the_operators_timezone() {
+        let mut state = TriggerState::default();
+        let at = DateTime::parse_from_rfc3339("2026-09-25T14:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        state.record(TriggerEvent {
+            at,
+            rule: "r".into(),
+            count: 1,
+            threshold: 1,
+            window_minutes: 5,
+        });
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        assert_eq!(state.event_views(&utc)[0].at, "2026-09-25 14:30:00");
+        let moscow = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        assert_eq!(state.event_views(&moscow)[0].at, "2026-09-25 17:30:00");
+        let ist = chrono::FixedOffset::east_opt(19800).unwrap();
+        assert_eq!(state.event_views(&ist)[0].at, "2026-09-25 20:00:00");
     }
 
     #[test]

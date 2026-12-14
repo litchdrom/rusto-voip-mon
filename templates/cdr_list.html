@@ -1,23 +1,10 @@
 {% extends "base.html" %}
 {% block title %}CDR list · rusto-voip-mon{% endblock %}
 {% block topbar_tools %}
-  {# Timezone override. The dropdown is wired to a JS handler in the
-     {% block scripts %} block below: changing the TZ issues a fetch
-     POST to /tz that updates the session cookie in place. No page
-     reload, no search re-run, filters preserved. The Set-Cookie
-     header is still applied so the new TZ sticks for subsequent
-     navigations. The <noscript> button falls back to a regular form
-     submit (which does redirect + re-run the search, but at least
-     the JS-disabled path is covered). #}
-  <form method="post" action="{{ base_path }}/tz" class="tz-form" id="tz-form">
-    <label for="tz-select" class="muted small">TZ</label>
-    <select name="tz_offset_secs" id="tz-select">
-      {{ tz_options_html|safe }}
-    </select>
-    <input type="hidden" name="next" value="" id="tz-next">
-    <span id="tz-status" class="tz-status" aria-live="polite"></span>
-    <noscript><button type="submit">Apply</button></noscript>
-  </form>
+  {# The timezone override, shared with the dashboard: changing the TZ
+     posts to /tz, which stores it in the session cookie. The list and
+     the dashboard then render their timestamps in that zone. #}
+{% include "_tz_picker.html" %}
 {% endblock %}
 {% block head %}
   {# Prefetch adjacent pages so Next/Prev feels instant.
@@ -360,50 +347,13 @@
 
 {% endblock %}
 {% block scripts %}
+{# The TZ dropdown handler, shared with the dashboard. It sits at the
+   top of this single scripts block because the template previously had
+   two such blocks and askama honored only the last — which dropped the
+   form-submit JS entirely and made the dropdown appear inert even
+   though the HTML was rendered. #}
 <script>
-// TZ dropdown: form-submit on change. Sits at the top of this single
-// scripts block because the template previously had two such blocks
-// and askama honored only the last — which dropped the form-submit
-// JS entirely and made the dropdown appear inert even though the
-// HTML was rendered. Consolidating into one block is the fix; the
-// breadcrumb logs make the live state observable in devtools if it
-// ever stops working again.
-(function() {
-  const select = document.getElementById('tz-select');
-  const form   = document.getElementById('tz-form');
-  const next   = document.getElementById('tz-next');
-  const status = document.getElementById('tz-status');
-  console.debug('[tz-form] IIFE start, select=%o form=%o next=%o status=%o', select, form, next, status);
-  if (!select || !form) {
-    console.warn('[tz-form] required elements missing; change handler NOT attached');
-    return;
-  }
-  if (next && !next.value) {
-    const u = new URL(window.location.href);
-    // Strip both the new (tz_offset_secs) and the legacy
-    // (tz_offset_hours) URL params so the redirect target lands on a
-    // clean URL. The server-side strip_tz_param does the same, but
-    // stripping here means the noscript fallback (a plain form
-    // submit) also works correctly.
-    u.searchParams.delete('tz_offset_secs');
-    u.searchParams.delete('tz_offset_hours');
-    next.value = u.pathname + u.search;
-  }
-  console.debug('[tz-form] next field populated: %o', next && next.value);
-  select.addEventListener('change', function() {
-    console.debug('[tz-form] change fired, value=%s, form.action=%s, next=%s',
-      select.value, form.action, next && next.value);
-    if (status) {
-      status.textContent = 'applying…';
-      status.className = 'tz-status tz-status-pending';
-    }
-    setTimeout(function() {
-      console.debug('[tz-form] calling form.submit() now');
-      form.submit();
-    }, 100);
-  });
-  console.debug('[tz-form] change listener attached');
-})();
+{% include "_tz_picker.js" %}
 </script>
 <script>
 // Clear one multi-select section: empty the text input(s) + uncheck the

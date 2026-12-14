@@ -32,7 +32,7 @@ const TOP_CODES: usize = 10;
 const TOP_SENSORS: usize = 10;
 
 /// The time buckets the codes heatmap can use, in minutes.
-const CODE_BUCKETS: [u32; 2] = [10, 30];
+const CODE_BUCKETS: [u32; 3] = [10, 30, 60];
 
 /// The bucket the codes heatmap uses when the operator has not said
 /// otherwise.
@@ -128,6 +128,12 @@ pub struct DashboardTemplate {
     pub user: Option<SessionUser>,
     /// Human-readable description of what the charts cover.
     pub scope: String,
+    /// The zone every timestamp on this page is in ("UTC+03:00").
+    /// The page says so, because a chart without its zone is a chart
+    /// nobody can read correctly.
+    pub tz_label: String,
+    /// The timezone dropdown — the same one the CDR list shows.
+    pub tz_options_html: String,
     /// The CDR list with the same filter applied.
     pub list_url: String,
     pub calls_over_time_svg: String,
@@ -152,12 +158,14 @@ pub struct DashboardTemplate {
     /// What the selection is now.
     pub sensors_label: String,
     /// The codes-per-sensor heatmap.
-    pub codes_heatmap_svg: String,
+    pub codes_heatmap_html: String,
     /// The bucket the heatmap uses, and the links that change it.
     pub codes_bucket_10_url: String,
     pub codes_bucket_30_url: String,
+    pub codes_bucket_60_url: String,
     pub codes_bucket_is_10: bool,
     pub codes_bucket_is_30: bool,
+    pub codes_bucket_is_60: bool,
     pub callers_svg: String,
     pub callees_svg: String,
     pub codes_svg: String,
@@ -201,6 +209,7 @@ pub async fn dashboard(
     let code_bucket = match params.first("codes_bucket").as_deref() {
         Some("10") => CODE_BUCKETS[0],
         Some("30") => CODE_BUCKETS[1],
+        Some("60") => CODE_BUCKETS[2],
         _ => DEFAULT_CODE_BUCKET,
     };
     let reason_schema = state.reason_schema.clone();
@@ -331,7 +340,7 @@ pub async fn dashboard(
         build_calls_chart(&time, stack_mode, &shown, &sensor_totals, &sensor_names);
 
     // --- the codes heatmap: sensors x time buckets.
-    let codes_heatmap_svg = build_codes_heatmap(&cells, &shown, &sensor_names);
+    let codes_heatmap_html = build_codes_heatmap(&cells, &shown, &sensor_names);
 
     // --- top callers / callees.
     let callers_svg = chart::bar_chart("Top callers", &rankers(&callers), &[], 480, 24);
@@ -404,7 +413,7 @@ pub async fn dashboard(
             .triggers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        (t.rule_views(), t.event_views())
+        (t.rule_views(), t.event_views(&tz))
     };
     let triggers_path = state
         .config
@@ -464,6 +473,11 @@ pub async fn dashboard(
         base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
         scope: scope_summary(&filters, &normalized),
+        tz_label: crate::routes::cdr::tz_label(tz.local_minus_utc()),
+        tz_options_html: crate::routes::cdr::render_tz_options_html(
+            tz.local_minus_utc(),
+            state.config.tz_offset_secs,
+        ),
         list_url: format!(
             "{}/?{}",
             state.config.base_path.as_str(),
@@ -493,11 +507,13 @@ pub async fn dashboard(
             .collect(),
         sensors_all_url: format!("{base}/dashboard{}", params.except("sensors")),
         sensors_label,
-        codes_heatmap_svg,
+        codes_heatmap_html,
         codes_bucket_10_url: view_url("codes_bucket", "10"),
         codes_bucket_30_url: view_url("codes_bucket", "30"),
+        codes_bucket_60_url: view_url("codes_bucket", "60"),
         codes_bucket_is_10: code_bucket == 10,
         codes_bucket_is_30: code_bucket == 30,
+        codes_bucket_is_60: code_bucket == 60,
         callers_svg,
         callees_svg,
         codes_svg,
@@ -639,21 +655,25 @@ fn build_calls_chart(
         ],
     };
 
-    // One column per hour. When the window spans more than one day the
-    // label carries the date too — "14:00" twice would be two
-    // different hours.
-    let multi_day = hours.first().map(|h| h.date()) != hours.last().map(|h| h.date());
+    // One column per hour. The axis carries the hour; where the day
+    // turns over the label becomes the date instead, so the axis stays
+    // readable instead of repeating a full timestamp on every bar.
     let mut columns: Vec<Column> = Vec::with_capacity(hours.len());
+    let mut prev_day: Option<chrono::NaiveDate> = None;
     for hour in &hours {
         let (total, failed) = match mode {
             StackMode::Sensor => hour_shown.get(hour).copied().unwrap_or((0, 0)),
             StackMode::Result => hour_totals.get(hour).copied().unwrap_or((0, 0)),
         };
-        let label = if multi_day {
-            hour.format("%m-%d %H:%M").to_string()
-        } else {
-            hour.format("%H:%M").to_string()
+        let label = hour.format("%H:%M").to_string();
+        // The date, where the day turns over. The first column keeps
+        // its hour — the scope line above the chart says which day
+        // the window starts on.
+        let note = match prev_day {
+            Some(day) if day != hour.date() => hour.format("%m-%d").to_string(),
+            _ => String::new(),
         };
+        prev_day = Some(hour.date());
         let title = if failed > 0 {
             format!(
                 "{} \u{2014} {} calls, {} failed",
@@ -693,7 +713,7 @@ fn build_calls_chart(
                 )
             }
         };
-        columns.push(column.with_title(title));
+        columns.push(column.with_title(title).with_note(note));
     }
 
     // The chart grows with the legend, so a many-sensor chart keeps a
@@ -746,15 +766,7 @@ fn build_codes_heatmap(
         (chart::MUTED, "no response"),
     ];
     if cells.is_empty() || shown.is_empty() {
-        return chart::heatmap(
-            "SIP codes per sensor",
-            &[],
-            &[],
-            &[],
-            &legend,
-            1200,
-            22,
-        );
+        return chart::heatmap_table("SIP codes per sensor", &[], &[], &[], &legend);
     }
 
     // The buckets, in order.
@@ -825,32 +837,30 @@ fn build_codes_heatmap(
                 } else {
                     0.0
                 },
-                value: chart::fmt_num(total as f64),
+                // The cell is narrow, so the count is shortened; the
+                // tooltip carries the exact number.
+                value: chart::fmt_compact(total),
                 title,
             }));
         }
         grid.push(row);
     }
 
-    let cols: Vec<String> = buckets
+    // The time labels stay short; the day each column belongs to is
+    // a header row of its own, so a week of buckets still reads.
+    let cols: Vec<chart::HeatColumn> = buckets
         .iter()
-        .map(|b| {
-            if multi_day {
-                b.format("%m-%d %H:%M").to_string()
+        .map(|b| chart::HeatColumn {
+            label: b.format("%H:%M").to_string(),
+            day: if multi_day {
+                b.format("%Y-%m-%d").to_string()
             } else {
-                b.format("%H:%M").to_string()
-            }
+                String::new()
+            },
+            title: b.format("%Y-%m-%d %H:%M").to_string(),
         })
         .collect();
-    chart::heatmap(
-        "SIP codes per sensor",
-        &rows,
-        &cols,
-        &grid,
-        &legend,
-        1200,
-        22,
-    )
+    chart::heatmap_table("SIP codes per sensor", &rows, &cols, &grid, &legend)
 }
 
 /// The sensor names, keyed by sensor id.
@@ -990,8 +1000,18 @@ mod dashboard_render_tests {
         ];
         DashboardTemplate {
             base_path: String::new(),
-            user: None,
+            // A logged-in operator: the topbar (and with it the
+            // timezone picker) is only rendered for a signed-in user.
+            user: Some(crate::auth::session::SessionUser::new(
+                1,
+                "alice".to_string(),
+                true,
+                true,
+                true,
+            )),
             scope: "2026-09-25 00:00 \u{2192} 2026-09-25 23:59 \u{00b7} loss \u{2265} 2%".to_string(),
+            tz_label: "UTC+03:00".to_string(),
+            tz_options_html: "<option value=\"10800\">Moscow</option>".to_string(),
             list_url: "/?loss_min=2".to_string(),
             calls_over_time_svg: chart::column_chart(
                 "Calls per hour",
@@ -1027,19 +1047,19 @@ mod dashboard_render_tests {
             }],
             sensors_all_url: "/dashboard".to_string(),
             sensors_label: "1 of 2 sensors shown".to_string(),
-            codes_heatmap_svg: chart::heatmap(
+            codes_heatmap_html: chart::heatmap_table(
                 "SIP codes per sensor",
                 &[],
                 &[],
                 &[],
                 &[],
-                1200,
-                22,
             ),
             codes_bucket_10_url: "/dashboard?codes_bucket=10".to_string(),
             codes_bucket_30_url: "/dashboard?codes_bucket=30".to_string(),
+            codes_bucket_60_url: "/dashboard?codes_bucket=60".to_string(),
             codes_bucket_is_10: false,
             codes_bucket_is_30: true,
+            codes_bucket_is_60: false,
             callers_svg: chart::bar_chart("Top callers", &bars, &[], 480, 24),
             callees_svg: chart::bar_chart("Top callees", &bars, &[], 480, 24),
             codes_svg: chart::bar_chart("Final SIP response code", &code_bars, &[], 480, 24),
@@ -1096,6 +1116,40 @@ mod dashboard_render_tests {
             calls,
             failed,
         }
+    }
+
+    /// The dashboard says which timezone its timestamps are in — and
+    /// offers the same picker the CDR list has. A chart in an unknown
+    /// zone cannot be read correctly.
+    #[test]
+    fn the_dashboard_shows_the_timezone() {
+        let html = tmpl().render().expect("template renders");
+        assert!(html.contains("times in"), "got: {html}");
+        assert!(html.contains("UTC+03:00"), "got: {html}");
+        assert!(html.contains("id=\"tz-select\""), "got: {html}");
+        assert!(html.contains("name=\"tz_offset_secs\""), "got: {html}");
+        // The trigger firings are in the same zone as everything else.
+        assert!(html.contains("when (UTC+03:00)"), "got: {html}");
+    }
+
+    /// A window that spans midnight marks the day turn-over on the
+    /// axis, so the labels stay short instead of repeating a full
+    /// timestamp on every bar.
+    #[test]
+    fn the_calls_chart_marks_the_day_turnover() {
+        let points = vec![
+            point("2026-12-14 23:00:00", 1, 10, 0),
+            point("2026-12-15 00:00:00", 1, 12, 0),
+        ];
+        let names = HashMap::new();
+        let svg = build_calls_chart(&points, StackMode::Sensor, &[1], &[(1, 22)], &names);
+        assert!(svg.contains("ch-day"), "got: {svg}");
+        assert!(svg.contains(">12-15<"), "got: {svg}");
+        // The hour labels stay short.
+        assert!(svg.contains(">23:00<"), "got: {svg}");
+        // The axis carries the hour, not the full timestamp (the
+        // tooltip still does).
+        assert!(!svg.contains(">12-14 23:00<"), "got: {svg}");
     }
 
     /// A cell of the codes heatmap.
@@ -1281,17 +1335,21 @@ mod dashboard_render_tests {
         let mut names = HashMap::new();
         names.insert(1u16, "probe-north".to_string());
         names.insert(2u16, "probe-south".to_string());
-        let svg = build_codes_heatmap(&cells, &[1, 2], &names);
+        let html = build_codes_heatmap(&cells, &[1, 2], &names);
         // The two buckets are the two columns.
-        assert!(svg.contains("14:00"), "got: {svg}");
-        assert!(svg.contains("14:30"), "got: {svg}");
+        assert!(html.contains("14:00"), "got: {html}");
+        assert!(html.contains("14:30"), "got: {html}");
         // The tooltip carries the breakdown of the cell.
-        assert!(svg.contains("200: 10"), "got: {svg}");
-        assert!(svg.contains("486: 3"), "got: {svg}");
+        assert!(html.contains("200: 10"), "got: {html}");
+        assert!(html.contains("486: 3"), "got: {html}");
         // The busiest cell is the strongest one.
-        assert!(svg.contains("fill-opacity=\"1.00\""), "got: {svg}");
+        assert!(html.contains("opacity:1.00"), "got: {html}");
+        // The grid is a table, so the header and the sensor names stay
+        // put while the buckets scroll under them.
+        assert!(html.contains("<table class=\"hm-table\">"), "got: {html}");
+        assert!(html.contains("probe-north"), "got: {html}");
         // A muted sensor has no row.
-        let svg = build_codes_heatmap(&cells, &[1], &names);
-        assert!(!svg.contains("probe-south"), "got: {svg}");
+        let html = build_codes_heatmap(&cells, &[1], &names);
+        assert!(!html.contains("probe-south"), "got: {html}");
     }
 }

@@ -23,7 +23,7 @@ use crate::{
 /// print `:MM` (`UTC+5:30` for IST, `UTC+5:45` for Nepal,
 /// `UTC+12:45` for Chatham). The label never includes a sign on
 /// `0` — that's just "UTC".
-fn tz_label(secs: i32) -> String {
+pub(crate) fn tz_label(secs: i32) -> String {
     if secs == 0 {
         return "UTC".to_string();
     }
@@ -53,7 +53,7 @@ fn tz_label(secs: i32) -> String {
 /// full set of populated timezones the operator might pick
 /// (whole hours plus the half- and quarter-hour zones).
 /// Sorted ascending so the dropdown reads naturally.
-fn render_tz_options_html(selected_secs: i32, default_secs: i32) -> String {
+pub(crate) fn render_tz_options_html(selected_secs: i32, default_secs: i32) -> String {
     // Offsets in seconds from UTC, sorted ascending. Whole-hour
     // entries keep the old short-form for compactness in the
     // dropdown; non-whole-hour entries are added so operators in
@@ -6077,7 +6077,15 @@ mod list_render_tests {
         let chips = sensor_chips(&distinct, names);
         let tmpl = CdrListTemplate {
             base_path: String::new(),
-            user: None,
+            // A signed-in operator: the topbar — and with it the
+            // timezone picker — only exists for one.
+            user: Some(crate::auth::session::SessionUser::new(
+                1,
+                "alice".to_string(),
+                true,
+                true,
+                true,
+            )),
             cdrs: rows,
             page: 1,
             page_size: 50,
@@ -6095,12 +6103,27 @@ mod list_render_tests {
             day_label: "today".into(),
             tz_offset_secs: 0,
             tz_default_secs: 0,
-            tz_options_html: String::new(),
+            tz_options_html: render_tz_options_html(0, 0),
             selected_cdr_ids: vec![],
             selected_flags: flags,
             selected_count: 0,
         };
         tmpl.render().expect("the list template must render")
+    }
+
+    /// The list page still carries the timezone picker. It is a shared
+    /// include now (the dashboard uses the same one), so a broken
+    /// include would take the picker off both pages.
+    #[test]
+    fn the_list_page_carries_the_timezone_picker() {
+        let html = render(vec![], FiltersView::default(), DistinctView::default());
+        assert!(html.contains("id=\"tz-select\""), "got: {html}");
+        assert!(html.contains("name=\"tz_offset_secs\""), "got: {html}");
+        assert!(html.contains("action=\"/tz\""), "got: {html}");
+        // The handler is in a <script> block, not as loose text on the
+        // page.
+        assert!(html.contains("<script>"), "got: {html}");
+        assert!(!html.contains("form.submit(); }\n</script>"), "got: {html}");
     }
 
     /// The sensor column shows the sensor's name, not a bare number —

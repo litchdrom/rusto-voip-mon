@@ -49,6 +49,7 @@ fn svg_style() -> &'static str {
     "<style>\
      .ch-title{fill:var(--fg,#e6e9ef);font-size:14px;font-weight:600}\
      .ch-axis{fill:var(--fg,#e6e9ef);opacity:.72;font-size:11px}\
+     .ch-day{fill:var(--fg,#e6e9ef);opacity:.55;font-size:11px;font-weight:600}\
      .ch-label{fill:var(--fg,#e6e9ef);opacity:.82;font-size:11px}\
      .ch-value{fill:var(--fg,#e6e9ef);font-size:11px}\
      .ch-legend-text{fill:var(--fg,#e6e9ef);opacity:.8;font-size:11px}\
@@ -70,6 +71,11 @@ pub struct Segment {
 #[derive(Debug, Clone)]
 pub struct Column {
     pub label: String,
+    /// A second label, drawn in place of `label` — the date of a
+    /// new day, for example. The axis then reads "04:00" for every
+    /// hour and "12-15" where the day turns over, instead of a smear
+    /// of full timestamps.
+    pub note: String,
     /// Hover tooltip — the full timestamp, the counts. Empty when the
     /// column says everything its label says.
     pub title: String,
@@ -82,6 +88,7 @@ impl Column {
     pub fn single(label: impl Into<String>, value: f64, color: &'static str) -> Self {
         Self {
             label: label.into(),
+            note: String::new(),
             title: String::new(),
             segments: vec![Segment { color, value }],
         }
@@ -92,6 +99,7 @@ impl Column {
     pub fn multi(label: impl Into<String>, segments: Vec<Segment>) -> Self {
         Self {
             label: label.into(),
+            note: String::new(),
             title: String::new(),
             segments,
         }
@@ -105,6 +113,7 @@ impl Column {
     ) -> Self {
         Self {
             label: label.into(),
+            note: String::new(),
             title: String::new(),
             segments: vec![
                 Segment {
@@ -122,6 +131,13 @@ impl Column {
     /// Attach a hover tooltip to the column.
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
+        self
+    }
+
+    /// Draw a second label under the axis instead of the column's own
+    /// one — the date where the day turns over.
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = note.into();
         self
     }
 
@@ -214,6 +230,36 @@ pub fn fmt_count(v: i64) -> String {
     }
 }
 
+/// The width of a piece of text in pixels.
+///
+/// A rough advance width for the 11px chart font — enough to tell
+/// whether two labels would touch. Every axis works its label step out
+/// from this, so a long label ("12-14 04:00") thins the axis out more
+/// than a short one ("04:00") instead of overlapping it.
+pub fn text_width(s: &str) -> f64 {
+    s.chars().count() as f64 * 6.2 + 2.0
+}
+
+/// A count in a form that fits into a small cell: "1,204" → "1.2k",
+/// "1,234,430" → "1.2M".
+pub fn fmt_compact(v: i64) -> String {
+    let a = v.unsigned_abs() as f64;
+    if a < 1_000.0 {
+        v.to_string()
+    } else if a < 1_000_000.0 {
+        trim_zero(v as f64 / 1_000.0, "k")
+    } else {
+        trim_zero(v as f64 / 1_000_000.0, "M")
+    }
+}
+
+/// "1.2k" — but "2k" when the fraction is zero.
+fn trim_zero(v: f64, suffix: &str) -> String {
+    let s = format!("{v:.1}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}{suffix}")
+}
+
 /// Round a maximum up to a "nice" axis top (1, 2, 5, 10 × 10^n), so
 /// the gridlines land on round numbers.
 fn nice_max(v: f64) -> f64 {
@@ -240,8 +286,7 @@ const LEGEND_ROW_H: f64 = 16.0;
 
 /// The width one legend entry takes.
 fn legend_item_width(label: &str) -> f64 {
-    // A rough advance width — 11px text averages ~6.2px a glyph.
-    15.0 + label.chars().count() as f64 * 6.2 + 20.0
+    15.0 + text_width(label) + 20.0
 }
 
 /// How many rows the legend needs at this width.
@@ -323,7 +368,9 @@ pub fn column_chart(
     width: u32,
     height: u32,
 ) -> String {
-    const LEFT: u32 = 52;
+    // The left margin carries the value axis. Its top label is
+    // "200k calls" — ten characters — so it needs the room.
+    const LEFT: u32 = 74;
     const RIGHT: u32 = 14;
     const TOP: u32 = 38;
     const BOTTOM: u32 = 30;
@@ -361,10 +408,12 @@ pub fn column_chart(
             "<line class=\"ch-grid\" x1=\"{LEFT}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
             LEFT + plot_w
         ));
+        // The axis counts are shortened ("200k"), so a six-digit
+        // number cannot push the plot off the card.
         let label = if i == 4 && !y_suffix.is_empty() {
-            format!("{} {}", fmt_num(top), y_suffix)
+            format!("{} {}", fmt_compact(top as i64), y_suffix)
         } else {
-            fmt_num(top * frac)
+            fmt_compact((top * frac) as i64)
         };
         svg.push_str(&format!(
             "<text class=\"ch-axis\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
@@ -406,26 +455,47 @@ pub fn column_chart(
             ));
         }
         // The value on top of the column, when there is room for it.
-        if col_w >= 26.0 && col.total() > 0.0 {
-            svg.push_str(&format!(
-                "<text class=\"ch-value\" x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
-                y - 5.0,
-                esc(&fmt_num(col.total()))
-            ));
+        // The room is measured against the *text*: a six-digit count
+        // is wider than the column it belongs to, and two of them side
+        // by side overlap into a smear.
+        if col.total() > 0.0 {
+            let value = fmt_count(col.total() as i64);
+            if col_w >= text_width(&value) + 6.0 {
+                svg.push_str(&format!(
+                    "<text class=\"ch-value\" x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
+                    y - 5.0,
+                    esc(&value)
+                ));
+            }
         }
         if !col.title.is_empty() {
             svg.push_str("</g>");
         }
     }
 
-    // X labels — thinned out so they never overlap.
-    let min_label_w = 38.0;
-    let step = ((min_label_w / col_w).ceil() as usize).max(1);
+    // X labels — thinned out so they never overlap. The step comes
+    // from the widest label in this chart, so a "04:00" axis stays
+    // dense while a "12-14 04:00" one thins itself out to fit.
+    // A column that carries a note shows the note instead of the time
+    // — that is how a day turn-over is marked.
+    let label_w = columns
+        .iter()
+        .map(|c| text_width(&c.label))
+        .fold(0.0f64, f64::max);
+    let step = ((label_w / col_w).ceil() as usize).max(1);
     for (i, col) in columns.iter().enumerate() {
+        let cx = LEFT as f64 + col_w * (i as f64 + 0.5);
+        if !col.note.is_empty() {
+            svg.push_str(&format!(
+                "<text class=\"ch-day\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+                TOP + plot_h + 18,
+                esc(&col.note)
+            ));
+            continue;
+        }
         if i % step != 0 {
             continue;
         }
-        let cx = LEFT as f64 + col_w * (i as f64 + 0.5);
         svg.push_str(&format!(
             "<text class=\"ch-axis\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
             TOP + plot_h + 18,
@@ -453,112 +523,173 @@ pub struct HeatCell {
     pub title: String,
 }
 
-/// A heatmap: rows of sensors, columns of time buckets.
+/// One column of the heatmap — one time bucket.
+#[derive(Debug, Clone)]
+pub struct HeatColumn {
+    /// The time label under the column ("04:00").
+    pub label: String,
+    /// The day the column belongs to ("2026-12-14"). Empty when the
+    /// whole window is a single day — the day row is then left out
+    /// and the time row carries the whole axis.
+    pub day: String,
+    /// The hover tooltip.
+    pub title: String,
+}
+
+/// The narrowest a heatmap cell may get, in pixels. A grid with more
+/// buckets than fit on the page scrolls sideways instead of shrinking
+/// the cells into an unreadable smear.
+const HEAT_CELL_MIN_W: f64 = 46.0;
+
+/// A heatmap as an HTML table — one row per sensor, one column per
+/// time bucket.
 ///
-/// The colour says *what* happened, the intensity says *how much*, and
-/// the tooltip carries the breakdown. A grid rather than a stack of
-/// bars, so a week of 10-minute buckets still fits on the page.
-pub fn heatmap(
+/// A table rather than an SVG, because a grid this wide has to
+/// scroll: the time header and the sensor-name column stick while the
+/// buckets scroll under them. Pure CSS — the page still needs no
+/// JavaScript.
+///
+/// The colour of a cell is the class of the SIP code, the shade is the
+/// number of calls, and the tooltip carries the breakdown.
+pub fn heatmap_table(
     title: &str,
     rows: &[String],
-    cols: &[String],
+    cols: &[HeatColumn],
     cells: &[Vec<Option<HeatCell>>],
     legend: &[(&str, &str)],
-    width: u32,
-    row_h: u32,
 ) -> String {
-    const LEFT: u32 = 150;
-    const RIGHT: u32 = 14;
-    const TOP: u32 = 46;
-    const BOTTOM: u32 = 10;
-
-    let legend_h = legend_rows(legend, width) * LEGEND_ROW_H as u32
-        + if legend.is_empty() { 0 } else { 8 };
-    let n_cols = cols.len().max(1);
-    let grid_w = width.saturating_sub(LEFT + RIGHT).max(1);
-    let cell_w = grid_w as f64 / n_cols as f64;
-    let grid_h = rows.len() as u32 * row_h;
-    let height = TOP + grid_h + BOTTOM + legend_h;
-
-    let mut svg = String::with_capacity(2048 + cells.len() * 96);
-    svg.push_str(&format!(
-        "<svg class=\"chart\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\" \
-         preserveAspectRatio=\"xMidYMid meet\" xmlns=\"http://www.w3.org/2000/svg\">",
+    let mut out = String::with_capacity(2048 + cells.len() * 96);
+    out.push_str("<div class=\"hm\">");
+    out.push_str(heatmap_style());
+    out.push_str(&format!(
+        "<span class=\"hm-title\">{}</span>",
         esc(title)
     ));
-    svg.push_str(svg_style());
-    svg.push_str(&format!(
-        "<text class=\"ch-title\" x=\"4\" y=\"20\">{}</text>",
-        esc(title)
-    ));
+    out.push_str("<div class=\"hm-scroll\"><table class=\"hm-table\">");
 
-    // The column labels — the start of each bucket. They are thinned
-    // out when the buckets are too narrow to carry them.
-    let label_step = ((22.0 / cell_w).ceil() as usize).max(1);
-    for (j, col) in cols.iter().enumerate() {
-        if j % label_step != 0 {
-            continue;
+    // --- the header. The day row groups the columns of the same day;
+    // it is left out when the whole window is a single day.
+    let has_days = cols.iter().any(|c| !c.day.is_empty());
+    out.push_str("<thead>");
+    if has_days {
+        out.push_str("<tr class=\"hm-dayrow\"><th class=\"hm-corner\"></th>");
+        let mut i = 0usize;
+        while i < cols.len() {
+            let day = cols[i].day.clone();
+            let mut span = 1usize;
+            while i + span < cols.len() && cols[i + span].day == day {
+                span += 1;
+            }
+            out.push_str(&format!(
+                "<th class=\"hm-day\" colspan=\"{span}\">{}</th>",
+                esc(&day)
+            ));
+            i += span;
         }
-        let cx = LEFT as f64 + cell_w * (j as f64 + 0.5);
-        svg.push_str(&format!(
-            "<text class=\"ch-axis\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
-            TOP - 10,
-            esc(col)
-        ));
+        out.push_str("</tr>");
     }
+    out.push_str("<tr class=\"hm-timerow\"><th class=\"hm-corner\">sensor</th>");
+    // The time labels are thinned out to the width of the narrowest
+    // cell, so they never touch.
+    let label_w = cols
+        .iter()
+        .map(|c| text_width(&c.label))
+        .fold(0.0f64, f64::max);
+    let step = ((label_w / HEAT_CELL_MIN_W).ceil() as usize).max(1);
+    for (j, col) in cols.iter().enumerate() {
+        if j % step == 0 {
+            out.push_str(&format!(
+                "<th title=\"{}\">{}</th>",
+                esc(&col.title),
+                esc(&col.label)
+            ));
+        } else {
+            out.push_str(&format!("<th title=\"{}\"></th>", esc(&col.title)));
+        }
+    }
+    out.push_str("</tr></thead><tbody>");
 
-    // The rows.
+    // --- the rows.
     for (i, row) in rows.iter().enumerate() {
-        let y = TOP + i as u32 * row_h;
-        let bar_h = row_h.saturating_sub(1).max(1);
-        svg.push_str(&format!(
-            "<text class=\"ch-label\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
-            LEFT - 8,
-            y as f64 + bar_h as f64 / 2.0 + 4.0,
-            esc(&truncate(row, 22))
+        out.push_str(&format!(
+            "<tr><th class=\"hm-row\" scope=\"row\">{}</th>",
+            esc(row)
         ));
         let row_cells = cells.get(i);
-        for j in 0..n_cols {
-            let x = LEFT as f64 + cell_w * j as f64;
+        for j in 0..cols.len() {
             match row_cells.and_then(|r| r.get(j)).and_then(|c| c.as_ref()) {
                 Some(c) => {
-                    svg.push_str(&format!("<g><title>{}</title>", esc(&c.title)));
-                    svg.push_str(&format!(
-                        "<rect x=\"{x:.1}\" y=\"{y}\" width=\"{:.1}\" height=\"{bar_h}\" rx=\"1\" fill=\"{}\" fill-opacity=\"{:.2}\"/>",
-                        cell_w - 1.0,
+                    out.push_str(&format!(
+                        "<td title=\"{}\"><span class=\"hm-fill\" style=\"background:{};opacity:{:.2}\"></span><span class=\"hm-num\">{}</span></td>",
+                        esc(&c.title),
                         c.color,
-                        c.intensity.clamp(0.08, 1.0)
+                        c.intensity.clamp(0.08, 1.0),
+                        esc(&c.value)
                     ));
-                    // The count in the cell, with a dark halo so it reads
-                    // on a pale cell as well as on a saturated one.
-                    if cell_w >= 20.0 && !c.value.is_empty() {
-                        svg.push_str(&format!(
-                            "<text class=\"ch-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" \
-                             stroke=\"#0b0e14\" stroke-width=\"2.4\" paint-order=\"stroke\">{}</text>",
-                            x + (cell_w - 1.0) / 2.0,
-                            y as f64 + bar_h as f64 / 2.0 + 4.0,
-                            esc(&c.value)
-                        ));
-                    }
-                    svg.push_str("</g>");
                 }
                 None => {
-                    // An empty bucket still gets a cell, so the grid reads
-                    // as a grid.
-                    svg.push_str(&format!(
-                        "<rect class=\"ch-track\" x=\"{x:.1}\" y=\"{y}\" width=\"{:.1}\" height=\"{bar_h}\" rx=\"1\"/>",
-                        cell_w - 1.0
-                    ));
+                    // An empty bucket still gets a cell, so the grid
+                    // reads as a grid.
+                    out.push_str("<td class=\"hm-empty\"></td>");
                 }
             }
         }
+        out.push_str("</tr>");
     }
+    out.push_str("</tbody></table></div>");
 
-    if legend_h > 0 {
-        svg.push_str(&svg_legend(legend, width, (height - 8) as f64));
+    // --- the legend.
+    if !legend.is_empty() {
+        out.push_str("<div class=\"hm-legend\">");
+        for (color, label) in legend {
+            out.push_str(&format!(
+                "<span class=\"hm-chip\"><i style=\"background:{}\"></i>{}</span>",
+                color,
+                esc(label)
+            ));
+        }
+        out.push_str("</div>");
     }
-    svg.push_str("</svg>");
-    svg
+    out.push_str("</div>");
+    out
+}
+
+/// The heatmap's own stylesheet, embedded in the markup it styles.
+///
+/// The page's CSS is served from disk while the HTML comes from the
+/// binary, so a stale style.css must not be able to turn the heatmap
+/// into an unreadable grid.
+fn heatmap_style() -> &'static str {
+    r#"<style>
+     .hm{--hm-cell-min:46px}
+     .hm-title{display:block;font-weight:600;font-size:.95rem;margin:0 0 8px}
+     .hm-scroll{overflow-x:auto;border:1px solid var(--border,#2a3142);border-radius:6px}
+     .hm-table{border-collapse:separate;border-spacing:0;width:100%}
+     .hm-table th,.hm-table td{padding:0;margin:0}
+     .hm-corner{position:sticky;left:0;z-index:3;background:var(--bg-elev,#1a1f2b);
+        text-align:left;padding:4px 8px;font-weight:600;white-space:nowrap;min-width:110px}
+     .hm-dayrow th{position:sticky;top:0;z-index:2;background:var(--bg-elev,#1a1f2b);
+        padding:3px 6px;font-size:.72rem;color:var(--fg-muted,#8a93a6);font-weight:600;
+        text-align:left;border-bottom:1px solid var(--border,#2a3142);white-space:nowrap}
+     .hm-timerow th{position:sticky;top:0;z-index:1;background:var(--bg-elev,#1a1f2b);
+        padding:3px 4px;font-size:.7rem;color:var(--fg-muted,#8a93a6);font-weight:400;
+        min-width:var(--hm-cell-min);white-space:nowrap}
+     .hm-row{position:sticky;left:0;z-index:1;background:var(--bg-elev,#1a1f2b);
+        text-align:left;padding:3px 8px;font-weight:400;white-space:nowrap;
+        max-width:190px;overflow:hidden;text-overflow:ellipsis}
+     .hm-table td{position:relative;min-width:var(--hm-cell-min);height:22px;
+        border-left:1px solid var(--border,#2a3142);
+        border-top:1px solid var(--border,#2a3142);
+        text-align:center;font-size:.72rem;font-variant-numeric:tabular-nums}
+     .hm-fill{position:absolute;top:0;left:0;right:0;bottom:0}
+     .hm-num{position:relative;color:var(--fg,#e6e9ef);
+        text-shadow:0 0 2px #0b0e14,0 0 2px #0b0e14}
+     .hm-empty{background:var(--bg-elev-2,#232938)}
+     .hm-legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:10px;
+        font-size:.78rem;color:var(--fg,#e6e9ef)}
+     .hm-chip{display:inline-flex;align-items:center;gap:6px}
+     .hm-chip i{width:10px;height:10px;border-radius:2px;display:inline-block}
+     </style>"#
 }
 
 /// A horizontal bar chart — the shape that fits phone numbers, sensor
@@ -750,6 +881,95 @@ mod tests {
         assert!(svg.contains("Top callers"), "got: {svg}");
         assert!(svg.contains("+15551234567"), "got: {svg}");
         assert!(svg.contains("12 \u{b7} 4m"), "got: {svg}");
+    }
+
+    /// The x-axis labels must never overlap. The step is worked out
+    /// from the widest label in the chart, so a chart of full
+    /// timestamps thins itself out instead of turning into a smear.
+    #[test]
+    fn the_axis_labels_never_overlap() {
+        let cols: Vec<Column> = (0..24)
+            .map(|i| Column::single(format!("12-14 {:02}:00", i), 10.0, ACCENT))
+            .collect();
+        let svg = column_chart("Calls", &cols, "calls", &[], 980, 240);
+        // Every drawn x-axis label. The value axis on the left is
+        // right-aligned, the x-axis labels are centred.
+        let mut xs: Vec<f64> = Vec::new();
+        for part in svg.split("<text ").skip(1) {
+            if !part.contains("class=\"ch-axis\"") || !part.contains("text-anchor=\"middle\"") {
+                continue;
+            }
+            if let Some(rest) = part.split("x=\"").nth(1) {
+                if let Some(x) = rest.split('"').next() {
+                    if let Ok(v) = x.parse::<f64>() {
+                        xs.push(v);
+                    }
+                }
+            }
+        }
+        assert!(xs.len() >= 2, "the chart must draw more than one label: {svg}");
+        let label_w = text_width("12-14 04:00");
+        for pair in xs.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= label_w,
+                "the axis labels overlap: {:?} in {svg}",
+                pair
+            );
+        }
+    }
+
+    /// A day turn-over is marked by the date, in place of the hour.
+    #[test]
+    fn a_day_marker_replaces_the_time_label() {
+        let cols = vec![
+            Column::single("23:00", 1.0, ACCENT),
+            Column::single("00:00", 2.0, ACCENT).with_note("12-15"),
+        ];
+        let svg = column_chart("Calls", &cols, "calls", &[], 980, 240);
+        assert!(svg.contains("ch-day"), "got: {svg}");
+        assert!(svg.contains(">12-15<"), "got: {svg}");
+    }
+
+    /// The heatmap is a table: a cell per (sensor, bucket), a header
+    /// row per day, and the sensor names in a column of their own.
+    #[test]
+    fn the_heatmap_is_a_table_with_a_cell_per_bucket() {
+        let cols = vec![
+            HeatColumn {
+                label: "14:00".into(),
+                day: "2026-12-14".into(),
+                title: "2026-12-14 14:00".into(),
+            },
+            HeatColumn {
+                label: "14:30".into(),
+                day: "2026-12-14".into(),
+                title: "2026-12-14 14:30".into(),
+            },
+        ];
+        let cell = HeatCell {
+            color: DANGER,
+            intensity: 1.0,
+            value: "12".into(),
+            title: "probe — 4xx".into(),
+        };
+        let cells = vec![vec![Some(cell), None]];
+        let html = heatmap_table(
+            "SIP codes per sensor",
+            &["probe-north".to_string()],
+            &cols,
+            &cells,
+            &[(DANGER, "4xx client error")],
+        );
+        assert!(html.contains("<table class=\"hm-table\">"), "got: {html}");
+        assert!(html.contains("14:00"), "got: {html}");
+        assert!(html.contains("2026-12-14"), "got: {html}");
+        assert!(html.contains("probe-north"), "got: {html}");
+        assert!(html.contains("opacity:1.00"), "got: {html}");
+        // The empty bucket still gets a cell, so the grid reads as a
+        // grid.
+        assert!(html.contains("hm-empty"), "got: {html}");
+        // The legend rides along.
+        assert!(html.contains("4xx client error"), "got: {html}");
     }
 
     #[test]

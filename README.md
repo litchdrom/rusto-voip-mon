@@ -51,9 +51,9 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   that goes quiet leaves a hole in its band — the legend carries each
   sensor's call count, and the sensors on show are picked from a **tick
   list** on the page: untick one and it is muted), a **SIP-codes heatmap**
-  (sensors against 10- or 30-minute buckets — the colour is the code,
-  the shade the number of calls), calls per sensor (the sniffing devices),
-  the distribution of the final SIP response code, and the MOS +
+  (sensors against 10-, 30- or 60-minute buckets — the colour is the
+  code, the shade the number of calls), calls per sensor (the sniffing
+  devices), the distribution of the final SIP response code, and the MOS +
   packet-loss distributions. A **time window selector** (1h / 6h / 24h /
   today) sits over the charts, and the hours can be split by sensor or by
   result (`?stack=sensor|result`). Everything is plain links and a GET
@@ -64,6 +64,20 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   the list beside it. The charts are inline SVG rendered on the server —
   no JavaScript, no second request — and each one carries its own
   stylesheet, so a stale `static/css/style.css` cannot grey them out
+  - **Readable by construction** — the axis labels thin themselves out
+    to the width of the longest label (a full timestamp never overlaps its
+    neighbour), a day turn-over is marked with the date instead of another
+    repeated hour, the value axis counts are shortened ("200k"), and the
+    heatmap is a **table with sticky headers** — the time row and the
+    sensor names stay put while a day of 10-minute buckets scrolls
+    sideways
+  - **One timezone everywhere** — the dashboard says which zone its
+    timestamps are in (`times in UTC+03:00`) and carries the same TZ
+    picker as the CDR list; the trigger firings are shown in that zone
+    too. The MySQL session timezone (`time_zone='+00:00'`, set by the
+    driver) does not matter — the app shifts the stored `calldate`
+    values in Rust, and the SQL deliberately avoids timezone-dependent
+    functions
 - **Triggers** — rules of the shape "if this filter matches more than N
   calls in the last W minutes, fire". A rule is written in the **same
   query-string language as the CDR list** (`sip_code=4,5&loss_min=2`), so

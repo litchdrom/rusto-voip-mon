@@ -1,5 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Dashboard · rusto-voip-mon{% endblock %}
+{% block topbar_tools %}
+{# The timezone picker, shared with the CDR list: the dashboard's
+   buckets are in the operator's zone, so the page has to say which
+   zone that is — and offer a way to change it. #}
+{% include "_tz_picker.html" %}
+{% endblock %}
 {% block head %}
 {# The dashboard carries its own stylesheet. The page's CSS is served
    from disk while this HTML comes from the binary, so a stale
@@ -9,6 +15,24 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+  .dash-title {
+    margin: 0;
+  }
+  .dash-scope {
+    margin: 4px 0 0;
+    font-size: 0.85rem;
+  }
+  .dash-scope strong {
+    color: var(--fg, #e6e9ef);
+    font-weight: 600;
+  }
+  .dash-panel {
+    padding: 12px 16px 14px;
+  }
+  .dash-panel h2 {
+    margin: 10px 0 2px;
+    font-size: 0.95rem;
   }
   .chart-grid {
     display: grid;
@@ -88,7 +112,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    margin: 0 0 10px;
+    margin: 0;
     font-size: 0.85rem;
   }
   .dash-controls span.muted {
@@ -108,14 +132,20 @@
     color: #0b0e14;
     font-weight: 600;
   }
-  .sensor-form h2 {
-    margin: 0 0 4px;
+  .dash-sep {
+    width: 1px;
+    align-self: stretch;
+    background: var(--border, #2a3142);
+    margin: 0 4px;
+  }
+  .sensor-form {
+    margin: 0;
   }
   .sensor-list {
     display: flex;
     flex-wrap: wrap;
     gap: 6px 18px;
-    margin: 10px 0 12px;
+    margin: 8px 0 12px;
   }
   .sensor-choice {
     display: inline-flex;
@@ -142,7 +172,12 @@
 
 <div class="dash">
   <div class="page-header">
-    <h1>Dashboard <span class="muted day-label">— {{ scope }}</span></h1>
+    <div>
+      <h1 class="dash-title">Dashboard</h1>
+      <p class="muted dash-scope">
+        {{ scope }} &middot; times in <strong>{{ tz_label }}</strong>
+      </p>
+    </div>
     <div class="actions">
       <a class="button" href="{{ list_url }}">Open this filter in the list</a>
     </div>
@@ -154,48 +189,54 @@
   </p>
   {% endif %}
 
-  <section class="card chart-card chart-wide">
-    {# The chart's controls are plain links — the page needs no
-       JavaScript, and every link carries the current filter with it. #}
+  {# The controls and the sensor picker live in one panel: they all
+     decide what the charts below show. #}
+  <section class="card dash-panel">
     <div class="dash-controls">
-      <span class="muted">split by</span>
-      <a href="{{ stack_sensor_url }}"{% if stack_is_sensor %} class="on"{% endif %}>sensor</a>
-      <a href="{{ stack_result_url }}"{% if !stack_is_sensor %} class="on"{% endif %}>result</a>
       <span class="muted">window</span>
       {% for link in time_urls %}
       <a href="{{ link.url }}">{{ link.label }}</a>
       {% endfor %}
+      <span class="dash-sep"></span>
+      <span class="muted">split by</span>
+      <a href="{{ stack_sensor_url }}"{% if stack_is_sensor %} class="on"{% endif %}>sensor</a>
+      <a href="{{ stack_result_url }}"{% if !stack_is_sensor %} class="on"{% endif %}>result</a>
     </div>
-    {{ calls_over_time_svg|safe }}
+
+    {# The sensor tick list — a GET form, so it works without
+       JavaScript. #}
+    <form method="get" action="{{ sensor_form_action }}" class="sensor-form">
+      <h2>Sensors</h2>
+      <p class="muted small">
+        Tick the sensors the charts should show. Unticking one mutes it: its
+        calls are left out of the charts, but it stays in the totals.
+        {% for field in sensor_form_fields %}
+        <input type="hidden" name="{{ field.name }}" value="{{ field.value }}">
+        {% endfor %}
+        <input type="hidden" name="sensors" value="">
+      </p>
+      <div class="sensor-list">
+        {% for c in sensor_choices %}
+        <label class="sensor-choice">
+          <input type="checkbox" name="sensors" value="{{ c.id }}"{% if c.checked %} checked{% endif %}>
+          <span class="sensor-name">{{ c.label }}</span>
+          <span class="muted">{{ c.calls }} calls</span>
+        </label>
+        {% endfor %}
+      </div>
+      <div class="sensor-actions">
+        <button type="submit" class="button">Apply</button>
+        <a class="button" href="{{ sensors_all_url }}">Show every sensor</a>
+        <span class="muted">{{ sensors_label }}</span>
+      </div>
+    </form>
   </section>
 
-  {# The sensor tick list — a GET form, so it works without
-     JavaScript. #}
-  <form method="get" action="{{ sensor_form_action }}" class="card sensor-form">
-    <h2>Sensors</h2>
-    <p class="muted small">
-      Tick the sensors the charts should show. Unticking one mutes it: its
-      calls are left out of the charts, but it stays in the totals.
-      {% for field in sensor_form_fields %}
-      <input type="hidden" name="{{ field.name }}" value="{{ field.value }}">
-      {% endfor %}
-      <input type="hidden" name="sensors" value="">
-    </p>
-    <div class="sensor-list">
-      {% for c in sensor_choices %}
-      <label class="sensor-choice">
-        <input type="checkbox" name="sensors" value="{{ c.id }}"{% if c.checked %} checked{% endif %}>
-        <span class="sensor-name">{{ c.label }}</span>
-        <span class="muted">{{ c.calls }} calls</span>
-      </label>
-      {% endfor %}
-    </div>
-    <div class="sensor-actions">
-      <button type="submit" class="button">Apply</button>
-      <a class="button" href="{{ sensors_all_url }}">Show every sensor</a>
-      <span class="muted">{{ sensors_label }}</span>
-    </div>
-  </form>
+  <section class="card chart-card chart-wide">
+    {# The chart's controls are plain links — the page needs no
+       JavaScript, and every link carries the current filter with it. #}
+    {{ calls_over_time_svg|safe }}
+  </section>
 
   <section class="card chart-card chart-wide">
     {# The colour of a cell is the SIP code, the shade is the number of
@@ -204,9 +245,10 @@
       <span class="muted">bucket</span>
       <a href="{{ codes_bucket_10_url }}"{% if codes_bucket_is_10 %} class="on"{% endif %}>10 min</a>
       <a href="{{ codes_bucket_30_url }}"{% if codes_bucket_is_30 %} class="on"{% endif %}>30 min</a>
+      <a href="{{ codes_bucket_60_url }}"{% if codes_bucket_is_60 %} class="on"{% endif %}>60 min</a>
       <span class="muted">the colour is the SIP code, the shade is the number of calls</span>
     </div>
-    {{ codes_heatmap_svg|safe }}
+    {{ codes_heatmap_html|safe }}
   </section>
 
   <div class="chart-grid">
@@ -295,7 +337,7 @@
     <table class="triggers">
       <thead>
         <tr>
-          <th>when (UTC)</th>
+          <th>when ({{ tz_label }})</th>
           <th>rule</th>
           <th class="num">count</th>
           <th class="num">threshold</th>
@@ -319,4 +361,9 @@
   </section>
 </div>
 
+{% endblock %}
+{% block scripts %}
+<script>
+{% include "_tz_picker.js" %}
+</script>
 {% endblock %}

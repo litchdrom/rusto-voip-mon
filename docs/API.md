@@ -230,13 +230,15 @@ A second chart is the **SIP-codes heatmap**: one row per sensor, one
 column per time bucket, the colour of a cell is the class of the SIP
 code most of that bucket's calls ended on (2xx green, 3xx amber, 4xx red,
 5xx/6xx orange), the shade is the number of calls, and the tooltip has
-the full breakdown.
+the full breakdown. It is a **table**, not an SVG: the time header and
+the sensor-name column stick while a day of 10-minute buckets scrolls
+sideways, and the day each column belongs to is a header row of its own.
 
 | Query param | Values | Notes |
 |---|---|---|
 | `stack` | `sensor` (default) &#124; `result` | `sensor` = one band per sensor; `result` = the calls that ended on a SIP response of 4xx or worse against the answered ones |
 | `sensors` | sensor ids | the tick list: `sensors=1&sensors=4` or `sensors=1,4`. The parameter is absent while nothing has been picked (every sensor is shown) and an empty list mutes every sensor |
-| `codes_bucket` | `30` (default) &#124; `10` | the bucket the codes heatmap cuts the window into, in minutes |
+| `codes_bucket` | `30` (default) &#124; `10` &#124; `60` | the bucket the codes heatmap cuts the window into, in minutes |
 
 The charts also carry a **time window selector** (1h / 6h / 24h / today),
 which sets `from` and `to` and keeps the other filters.
@@ -250,6 +252,15 @@ The response is HTML: the charts are inline SVG, rendered on the server, so
 the page needs no JavaScript and no second request. Each SVG carries its
 own stylesheet and every colour has a literal fallback, so the charts
 stay legible even when the served `static/css/style.css` is out of date.
+The heatmap is plain HTML with its own stylesheet for the same reason.
+
+Every timestamp on the dashboard is in the operator's **chosen timezone**:
+the page says which one (`times in UTC+03:00`) and carries the same TZ
+picker as the CDR list, so it can be changed without leaving the page.
+The MySQL session timezone the driver sets (`time_zone='+00:00'`) does
+not matter — the app shifts the stored `calldate` values in Rust and
+the SQL avoids timezone-dependent functions. The trigger firings listed
+at the bottom of the page are in the same zone.
 
 ```bash
 # The dashboard for the calls that lost more than 2% of their packets

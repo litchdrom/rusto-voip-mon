@@ -1,0 +1,15 @@
+{# The timezone override, shared by the CDR list and the dashboard.
+
+   The dropdown posts the chosen offset to /tz, which stores it in the
+   session cookie; every page then renders its timestamps in that zone.
+   The dashboard needs it as much as the list does: a chart whose
+   buckets are in an unknown zone cannot be read at all. #}
+<form method="post" action="{{ base_path }}/tz" class="tz-form" id="tz-form">
+  <label for="tz-select" class="muted small">TZ</label>
+  <select name="tz_offset_secs" id="tz-select">
+    {{ tz_options_html|safe }}
+  </select>
+  <input type="hidden" name="next" value="" id="tz-next">
+  <span id="tz-status" class="tz-status" aria-live="polite"></span>
+  <noscript><button type="submit">Apply</button></noscript>
+</form>
