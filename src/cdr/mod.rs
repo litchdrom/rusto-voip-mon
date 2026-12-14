@@ -786,8 +786,24 @@ pub struct CdrFilters {
     /// `cdr.sipcalledport`). Multi-value (any-of), same semantics
     /// as `src_port`. `0` rejected at the parse step.
     pub dst_port: Vec<u16>,
+    /// Minimum MOS, in the column's own scale (MOS × 10 — so 4.2
+    /// is stored as 42). `cdr.mos_min_mult10` uses the same scale,
+    /// which is why the normalized filter is a straight copy.
     pub mos_min: Option<u8>,
+    /// Maximum MOS, same scale as `mos_min`.
     pub mos_max: Option<u8>,
+    /// Minimum RTP packet loss, in **percent**, on either leg.
+    /// `2.0` means "at least 2% lost". VoIPmonitor stores the loss as
+    /// percent × 1000 (`*_packet_loss_perc_mult1000`), so 2.0% comes
+    /// back as 2000.
+    pub loss_min: Option<f64>,
+    /// Minimum average RTP jitter, in **milliseconds**, on either leg.
+    /// VoIPmonitor stores it as ms × 10 (`*_avgjitter_mult10`).
+    pub jitter_min: Option<f64>,
+    /// Minimum average one-way RTP delay, in **milliseconds**, on
+    /// either leg. VoIPmonitor stores it as ms × 100
+    /// (`*_delay_avg_mult100`).
+    pub delay_min: Option<f64>,
     pub min_duration: Option<u32>,
     pub max_duration: Option<u32>,
     pub page: Option<u32>,
@@ -858,8 +874,19 @@ impl CdrFilters {
                 .copied()
                 .filter(|&p| p > 0)
                 .collect(),
-            mos_min_mult10: self.mos_min.map(|m| (m as u16) * 10),
-            mos_max_mult10: self.mos_max.map(|m| (m as u16) * 10),
+            // MOS: the filter carries the column's own scale (MOS ×
+            // 10) and `cdr.mos_min_mult10` uses the same scale — so
+            // this is a straight copy. It used to be multiplied by 10
+            // a second time here, which made a "MOS ≥ 4.0" threshold
+            // bind 420 and match nothing at all.
+            mos_min_mult10: self.mos_min.map(|m| m as u16),
+            mos_max_mult10: self.mos_max.map(|m| m as u16),
+            // Quality thresholds — converted into the columns' own
+            // scales here so the SQL stays integer-typed and the bind
+            // values can't drift on a float.
+            loss_min_permille: self.loss_min.map(|v| (v * 1000.0).round() as u32),
+            jitter_min_decimillis: self.jitter_min.map(|v| (v * 10.0).round() as u32),
+            delay_min_centimillis: self.delay_min.map(|v| (v * 100.0).round() as u32),
             min_duration: self.min_duration,
             max_duration: self.max_duration,
             page,
@@ -955,6 +982,9 @@ mod in_clause_tests {
             dst_port: vec![],
             mos_min_mult10: None,
             mos_max_mult10: None,
+            loss_min_permille: None,
+            jitter_min_decimillis: None,
+            delay_min_centimillis: None,
             min_duration: None,
             max_duration: None,
             page: 1,
@@ -1143,6 +1173,90 @@ mod in_clause_tests {
         raw.media_ip = None;
         let normalized = raw.normalized(FixedOffset::east_opt(0).unwrap());
         assert!(normalized.media_ips.is_empty());
+    }
+
+    /// The packet-loss filter matches EITHER leg. The A and the B leg
+    /// are two different network paths, and "which calls lost
+    /// packets" must not require both directions to be bad.
+    #[test]
+    fn the_loss_filter_matches_either_leg() {
+        let mut f = f(vec![], vec![]);
+        f.loss_min_permille = Some(2000);
+        let (sql, binds) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert_eq!(
+            sql,
+            "WHERE (cdr.a_packet_loss_perc_mult1000 >= ? OR cdr.b_packet_loss_perc_mult1000 >= ?)"
+        );
+        // The threshold is bound once per side.
+        assert_eq!(binds, vec![FilterBind::U32(2000), FilterBind::U32(2000)]);
+    }
+
+    /// Same shape for the average jitter.
+    #[test]
+    fn the_jitter_filter_matches_either_leg() {
+        let mut f = f(vec![], vec![]);
+        f.jitter_min_decimillis = Some(300);
+        let (sql, binds) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert_eq!(
+            sql,
+            "WHERE (cdr.a_avgjitter_mult10 >= ? OR cdr.b_avgjitter_mult10 >= ?)"
+        );
+        assert_eq!(binds, vec![FilterBind::U32(300), FilterBind::U32(300)]);
+    }
+
+    /// Same shape for the average one-way delay.
+    #[test]
+    fn the_delay_filter_matches_either_leg() {
+        let mut f = f(vec![], vec![]);
+        f.delay_min_centimillis = Some(15000);
+        let (sql, binds) = f.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert_eq!(
+            sql,
+            "WHERE (cdr.a_delay_avg_mult100 >= ? OR cdr.b_delay_avg_mult100 >= ?)"
+        );
+        assert_eq!(binds, vec![FilterBind::U32(15000), FilterBind::U32(15000)]);
+    }
+
+    /// The thresholds are typed in the operator's units (percent, ms)
+    /// and converted into the columns' own scales — loss is stored
+    /// as percent × 1000, jitter as ms × 10, delay as ms × 100.
+    #[test]
+    fn the_quality_thresholds_scale_into_the_columns_units() {
+        let mut raw = CdrFilters::default();
+        raw.loss_min = Some(2.0);
+        raw.jitter_min = Some(30.0);
+        raw.delay_min = Some(150.0);
+        let n = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.loss_min_permille, Some(2000));
+        assert_eq!(n.jitter_min_decimillis, Some(300));
+        assert_eq!(n.delay_min_centimillis, Some(15000));
+    }
+
+    /// A fractional threshold must not be truncated: "0.5%" is 500 in
+    /// the column's scale, not 5.
+    #[test]
+    fn a_fractional_loss_threshold_is_not_truncated() {
+        let mut raw = CdrFilters::default();
+        raw.loss_min = Some(0.5);
+        let n = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.loss_min_permille, Some(500));
+    }
+
+    /// The MOS threshold binds the column's own scale. `cdr.mos_min_mult10`
+    /// is MOS × 10, so "MOS ≥ 4.2" binds 42. The old code multiplied
+    /// by 10 once more and compared against 420 — a value no MOS can
+    /// reach, so the filter silently matched nothing.
+    #[test]
+    fn the_mos_threshold_binds_the_columns_own_scale() {
+        let mut raw = CdrFilters::default();
+        raw.mos_min = Some(42); // 4.2
+        let n = raw.normalized(FixedOffset::east_opt(0).unwrap());
+        assert_eq!(n.mos_min_mult10, Some(42));
+        let mut nf = f(vec![], vec![]);
+        nf.mos_min_mult10 = n.mos_min_mult10;
+        let (sql, binds) = nf.to_where(IpColumnShape::LegacyInt, 0, 0, &ReasonSchema::UNSUPPORTED);
+        assert_eq!(sql, "WHERE mos_min_mult10 >= ?");
+        assert_eq!(binds, vec![FilterBind::U16(42)]);
     }
 
     /// Comma-separated caller input from the form (`?caller=145,165,167`)
@@ -1502,8 +1616,19 @@ pub struct NormalizedFilters {
     /// emits `cdr.sipcalledport IN (?, ?, ?)`. Multi-value lets
     /// the operator match any of several trunks at once.
     pub dst_port: Vec<u16>,
+    /// MOS threshold in the column's own scale (MOS × 10).
     pub mos_min_mult10: Option<u16>,
+    /// MOS threshold in the column's own scale (MOS × 10).
     pub mos_max_mult10: Option<u16>,
+    /// Minimum packet loss on either leg, in the column's scale
+    /// (percent × 1000).
+    pub loss_min_permille: Option<u32>,
+    /// Minimum average jitter on either leg, in the column's scale
+    /// (milliseconds × 10).
+    pub jitter_min_decimillis: Option<u32>,
+    /// Minimum average one-way delay on either leg, in the column's
+    /// scale (milliseconds × 100).
+    pub delay_min_centimillis: Option<u32>,
     pub min_duration: Option<u32>,
     pub max_duration: Option<u32>,
     pub page: u32,
@@ -1723,6 +1848,28 @@ impl NormalizedFilters {
         if let Some(m) = self.mos_max_mult10 {
             parts.push("mos_min_mult10 <= ?".into());
             binds.push(FilterBind::U16(m));
+        }
+        // Quality thresholds — "either leg" semantics. The A and
+        // the B leg are two different network paths; the operator
+        // asks "which calls lost packets", not "which calls lost
+        // packets in both directions".
+        if let Some(v) = self.loss_min_permille {
+            parts.push(
+                "(cdr.a_packet_loss_perc_mult1000 >= ? OR cdr.b_packet_loss_perc_mult1000 >= ?)"
+                    .into(),
+            );
+            binds.push(FilterBind::U32(v));
+            binds.push(FilterBind::U32(v));
+        }
+        if let Some(v) = self.jitter_min_decimillis {
+            parts.push("(cdr.a_avgjitter_mult10 >= ? OR cdr.b_avgjitter_mult10 >= ?)".into());
+            binds.push(FilterBind::U32(v));
+            binds.push(FilterBind::U32(v));
+        }
+        if let Some(v) = self.delay_min_centimillis {
+            parts.push("(cdr.a_delay_avg_mult100 >= ? OR cdr.b_delay_avg_mult100 >= ?)".into());
+            binds.push(FilterBind::U32(v));
+            binds.push(FilterBind::U32(v));
         }
         if let Some(d) = self.min_duration {
             parts.push("duration >= ?".into());
@@ -2176,6 +2323,9 @@ pub async fn ids_for_query_string(
         called: params.first("called"),
         mos_min: params.first("mos_min"),
         mos_max: params.first("mos_max"),
+        loss_min: params.first("loss_min"),
+        jitter_min: params.first("jitter_min"),
+        delay_min: params.first("delay_min"),
         duration_min: params.first("duration_min"),
         duration_max: params.first("duration_max"),
         // src_port / dst_port are read directly via
@@ -3029,6 +3179,9 @@ mod reason_tests {
             dst_port: vec![],
             mos_min_mult10: None,
             mos_max_mult10: None,
+            loss_min_permille: None,
+            jitter_min_decimillis: None,
+            delay_min_centimillis: None,
             min_duration: None,
             max_duration: None,
             page: 1,

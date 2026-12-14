@@ -25,7 +25,8 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
 - **CDR list** (`GET /`)
   - Filters: time range, caller / called (substring **or** exact multi-value
     IN-list), source / destination IP, **media IP** (either RTP leg), SIP
-    response code, MOS range, sensor ID, duration
+    response code, MOS range, **quality thresholds** (packet loss %, average
+    jitter ms, one-way delay ms — either leg), sensor ID, duration
   - **Termination reason** column — why the call ended. VoIPmonitor keeps
     it as an FK into its `cdr_reason` lookup table
     (`cdr.reason_q850_text_id` / `cdr.reason_sip_text_id`) plus the numeric
@@ -504,6 +505,13 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     decoded to PCM and served as WAV (`GET /cdr/:id/audio.wav`), with the
     dynamic payload types (96-127) bound to their codec through the SDP's
     `a=rtpmap:` line
+  - **Quality thresholds on the CDR list** — minimum packet loss (%),
+    average jitter (ms) and average one-way delay (ms), each matching
+    *either* leg: the two directions are two different network paths, and
+    "which calls lost packets" must not require both to be bad. The MOS
+    threshold was repaired on the way — a fractional MOS (`4.2`) was
+    dropped by the parser and the form came back showing a tenth of what
+    was typed
   - **Media endpoints on the CDR list** — a `media` column shows the RTP
     endpoints that actually carried the audio (`a_saddr → b_saddr`), which
     on a proxied call are a completely different pair from the SIP

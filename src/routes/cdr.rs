@@ -298,6 +298,12 @@ pub struct FiltersView {
     pub sip_code_str: String,
     pub mos_min_str: String,
     pub mos_max_str: String,
+    /// Loss threshold in percent, shown in the form.
+    pub loss_min_str: String,
+    /// Jitter threshold in milliseconds, shown in the form.
+    pub jitter_min_str: String,
+    /// One-way delay threshold in milliseconds, shown in the form.
+    pub delay_min_str: String,
     pub duration_min_str: String,
     pub duration_max_str: String,
     /// UDP source port typed in the form. Empty string when
@@ -366,6 +372,10 @@ impl FiltersView {
             dst_ip,
             media_ip,
             sip_code_str: sip_code,
+            // MOS is stored in the column's scale (MOS × 10), so
+            // dividing by 10 here is what puts "4.2" back into the
+            // form. (It used to divide a whole-number MOS by 10 —
+            // a 4.0 threshold came back as "0.4".)
             mos_min_str: f
                 .mos_min
                 .map(|m| format!("{:.1}", m as f32 / 10.0))
@@ -374,6 +384,9 @@ impl FiltersView {
                 .mos_max
                 .map(|m| format!("{:.1}", m as f32 / 10.0))
                 .unwrap_or_default(),
+            loss_min_str: f.loss_min.map(fmt_threshold).unwrap_or_default(),
+            jitter_min_str: f.jitter_min.map(fmt_threshold).unwrap_or_default(),
+            delay_min_str: f.delay_min.map(fmt_threshold).unwrap_or_default(),
             duration_min_str: f
                 .min_duration
                 .map(|v| v.to_string())
@@ -436,6 +449,15 @@ impl FiltersView {
         if !self.mos_max_str.is_empty() {
             parts.push(("mos_max".into(), self.mos_max_str.clone()));
         }
+        if !self.loss_min_str.is_empty() {
+            parts.push(("loss_min".into(), self.loss_min_str.clone()));
+        }
+        if !self.jitter_min_str.is_empty() {
+            parts.push(("jitter_min".into(), self.jitter_min_str.clone()));
+        }
+        if !self.delay_min_str.is_empty() {
+            parts.push(("delay_min".into(), self.delay_min_str.clone()));
+        }
         if !self.duration_min_str.is_empty() {
             parts.push(("duration_min".into(), self.duration_min_str.clone()));
         }
@@ -493,6 +515,9 @@ pub async fn cdr_list(
         called: params.first("called"),
         mos_min: params.first("mos_min"),
         mos_max: params.first("mos_max"),
+        loss_min: params.first("loss_min"),
+        jitter_min: params.first("jitter_min"),
+        delay_min: params.first("delay_min"),
         duration_min: params.first("duration_min"),
         duration_max: params.first("duration_max"),
         // src_port / dst_port are read directly via
@@ -3871,6 +3896,9 @@ pub async fn cdr_export_csv(
         called: params.first("called"),
         mos_min: params.first("mos_min"),
         mos_max: params.first("mos_max"),
+        loss_min: params.first("loss_min"),
+        jitter_min: params.first("jitter_min"),
+        delay_min: params.first("delay_min"),
         duration_min: params.first("duration_min"),
         duration_max: params.first("duration_max"),
         // src_port / dst_port are read directly via
@@ -4112,8 +4140,16 @@ pub(crate) fn build_filters(q: &SingleParams, params: &QueryParams) -> CdrFilter
         // carried the signalling.
         media_ip: merge_csv(params.all("media_ip")).filter(|s| !s.is_empty()),
         sip_code: merge_csv(params.all("sip_code")).filter(|s| !s.is_empty()),
-        mos_min: parse_opt(q.mos_min.as_deref()),
-        mos_max: parse_opt(q.mos_max.as_deref()),
+        // MOS thresholds: "4.2" → 42 (the column's own scale).
+        // `parse_opt::<u8>` used to parse this, which silently dropped
+        // every fractional MOS — the form invites 0.1 steps, so
+        // "4.2" was discarded and the filter did nothing at all.
+        mos_min: parse_mos(q.mos_min.as_deref()),
+        mos_max: parse_mos(q.mos_max.as_deref()),
+        // Quality thresholds, in the operator's units: percent, ms, ms.
+        loss_min: parse_threshold(q.loss_min.as_deref()),
+        jitter_min: parse_threshold(q.jitter_min.as_deref()),
+        delay_min: parse_threshold(q.delay_min.as_deref()),
         min_duration: parse_opt(q.duration_min.as_deref()),
         max_duration: parse_opt(q.duration_max.as_deref()),
         // UDP source/dst port filters — typed numbers from the form
@@ -4215,6 +4251,13 @@ pub(crate) struct SingleParams {
     pub called: Option<String>,
     pub mos_min: Option<String>,
     pub mos_max: Option<String>,
+    /// Minimum RTP loss, in percent, on either leg.
+    pub loss_min: Option<String>,
+    /// Minimum average RTP jitter, in milliseconds, on either leg.
+    pub jitter_min: Option<String>,
+    /// Minimum average one-way RTP delay, in milliseconds, on either
+    /// leg.
+    pub delay_min: Option<String>,
     pub duration_min: Option<String>,
     pub duration_max: Option<String>,
     // src_port / dst_port are intentionally absent here — they
@@ -4267,6 +4310,57 @@ pub(crate) fn merge_u64_list(values: Option<&[String]>) -> Vec<u64> {
         .into_iter()
         .filter_map(|s| s.parse::<u64>().ok())
         .collect()
+}
+
+/// Parse a MOS threshold ("4.2") into the column's own scale (MOS ×
+/// 10 — 4.2 becomes 42).
+///
+/// The value is a MOS score in the 0.0 .. 5.0 range, and the form
+/// offers 0.1 steps, so the parse has to survive a fractional input:
+/// `4.2` → 42, `4` → 40, `3.75` → 38 (rounded to the
+/// nearest 0.1). Anything outside 0.0 .. 5.0, or unparseable, is
+/// dropped with a warning — a threshold of 9 would match nothing and
+/// look like a broken filter.
+fn parse_mos(s: Option<&str>) -> Option<u8> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=5.0).contains(&v) => Some((v * 10.0).round() as u8),
+        _ => {
+            tracing::warn!(value = s, "ignored unparseable MOS filter");
+            None
+        }
+    }
+}
+
+/// Parse a non-negative numeric threshold (loss %, jitter ms, delay
+/// ms). Empty / whitespace / unparseable / negative → None.
+fn parse_threshold(s: Option<&str>) -> Option<f64> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+        _ => {
+            tracing::warn!(value = s, "ignored unparseable threshold filter");
+            None
+        }
+    }
+}
+
+/// Render a threshold for the form: no trailing zeros ("2" rather than
+/// "2.0"), at most two decimals.
+fn fmt_threshold(v: f64) -> String {
+    let s = format!("{:.2}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    if s.is_empty() {
+        "0".to_string()
+    } else {
+        s
+    }
 }
 
 /// Parse an optional form field. Empty / whitespace → None.
@@ -5897,6 +5991,17 @@ mod list_render_tests {
         assert!(html.contains("value=\"192.168.5.10\""), "got: {html}");
     }
 
+    /// The quality thresholds are in the filter form, next to the MOS
+    /// ones — they are the same kind of input, and an operator looking
+    /// for a bad call reaches for all of them at once.
+    #[test]
+    fn the_quality_thresholds_are_in_the_form() {
+        let html = render(vec![], FiltersView::default(), DistinctView::default());
+        assert!(html.contains("name=\"loss_min\""), "got: {html}");
+        assert!(html.contains("name=\"jitter_min\""), "got: {html}");
+        assert!(html.contains("name=\"delay_min\""), "got: {html}");
+    }
+
     /// The empty-state row must span exactly as many columns as the
     /// header has. Adding a column without touching the colspan
     /// leaves the "no CDRs" row narrower than the table.
@@ -5914,5 +6019,87 @@ mod list_render_tests {
             html.contains(&format!("colspan=\"{columns}\"")),
             "the empty row must span {columns} columns; got: {html}"
         );
+    }
+}
+
+#[cfg(test)]
+mod quality_filter_tests {
+    //! The numeric quality thresholds on `GET /` — packet loss,
+    //! jitter and one-way delay — plus the MOS threshold that had to
+    //! be repaired for fractional MOS to work at all.
+
+    use super::*;
+
+    /// A fractional MOS threshold must survive the query-string parse:
+    /// the form offers 0.1 steps, and "4.2" used to be dropped
+    /// entirely (it was parsed as an integer, so the filter silently
+    /// did nothing).
+    #[test]
+    fn a_fractional_mos_threshold_is_parsed() {
+        assert_eq!(parse_mos(Some("4.2")), Some(42));
+        assert_eq!(parse_mos(Some("4")), Some(40));
+        assert_eq!(parse_mos(Some("0")), Some(0));
+        assert_eq!(parse_mos(Some(" 3.5 ")), Some(35));
+        // Out of the 0.0 .. 5.0 MOS range, or unparseable → no filter.
+        assert_eq!(parse_mos(Some("5.1")), None);
+        assert_eq!(parse_mos(Some("-1")), None);
+        assert_eq!(parse_mos(Some("abc")), None);
+        assert_eq!(parse_mos(Some("")), None);
+        assert_eq!(parse_mos(None), None);
+    }
+
+    /// The quality thresholds are plain non-negative numbers.
+    #[test]
+    fn a_quality_threshold_is_parsed() {
+        assert_eq!(parse_threshold(Some("2")), Some(2.0));
+        assert_eq!(parse_threshold(Some("0.5")), Some(0.5));
+        assert_eq!(parse_threshold(Some("30")), Some(30.0));
+        // Negative / unparseable → no filter.
+        assert_eq!(parse_threshold(Some("-1")), None);
+        assert_eq!(parse_threshold(Some("abc")), None);
+        assert_eq!(parse_threshold(Some("")), None);
+        assert_eq!(parse_threshold(None), None);
+    }
+
+    /// A threshold comes back into the form without trailing zeros —
+    /// "2", not "2.00".
+    #[test]
+    fn a_threshold_is_rendered_without_trailing_zeros() {
+        assert_eq!(fmt_threshold(2.0), "2");
+        assert_eq!(fmt_threshold(0.5), "0.5");
+        assert_eq!(fmt_threshold(30.0), "30");
+        assert_eq!(fmt_threshold(100.0), "100");
+        assert_eq!(fmt_threshold(0.0), "0");
+    }
+
+    /// The MOS filter comes back as the operator typed it. It used to
+    /// divide a whole-number MOS by 10 — a 4.0 threshold came back
+    /// as "0.4" in the form.
+    #[test]
+    fn the_mos_filter_is_rendered_in_mos_units() {
+        let mut raw = crate::cdr::CdrFilters::default();
+        raw.mos_min = Some(42); // 4.2
+        raw.mos_max = Some(30); // 3.0
+        let view = FiltersView::from(&raw, chrono::FixedOffset::east_opt(0).unwrap(), true);
+        assert_eq!(view.mos_min_str, "4.2");
+        assert_eq!(view.mos_max_str, "3.0");
+    }
+
+    /// The quality filters travel with the export query, so the CSV
+    /// export and the "zip of all matching" button apply the same
+    /// filter as the page — otherwise the operator would scope the
+    /// list and then download everything.
+    #[test]
+    fn export_query_carries_the_quality_filters() {
+        let mut raw = crate::cdr::CdrFilters::default();
+        raw.loss_min = Some(2.0);
+        raw.jitter_min = Some(30.0);
+        raw.delay_min = Some(150.0);
+        let view = FiltersView::from(&raw, chrono::FixedOffset::east_opt(0).unwrap(), true);
+        let qs = view.export_query();
+        let params = parse_query_params(&qs);
+        assert_eq!(params.first("loss_min").as_deref(), Some("2"));
+        assert_eq!(params.first("jitter_min").as_deref(), Some("30"));
+        assert_eq!(params.first("delay_min").as_deref(), Some("150"));
     }
 }

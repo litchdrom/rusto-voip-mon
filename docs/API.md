@@ -208,7 +208,10 @@ defaults give "today's CDRs, page 1, 50 per page".
 | `src_ip`, `dst_ip` | CSV | repeated keys OR comma-separated |
 | `media_ip` | CSV | RTP media endpoints (`cdr.a_saddr` / `cdr.b_saddr`) — repeated keys OR comma-separated; matches **either** leg, so a value is "any call whose media touched this host" |
 | `sip_code` | CSV | e.g. `486,487,503` |
-| `mos_min`, `mos_max` | `0.0 .. 5.0` | |
+| `mos_min`, `mos_max` | `0.0 .. 5.0` | 0.1 steps — `mos_min=4.2` means "MOS ≥ 4.2" |
+| `loss_min` | percent | minimum RTP packet loss on **either** leg (`cdr.a_packet_loss_perc_mult1000` / `b_…`) |
+| `jitter_min` | milliseconds | minimum average RTP jitter on **either** leg (`cdr.a_avgjitter_mult10` / `b_…`) |
+| `delay_min` | milliseconds | minimum average one-way RTP delay on **either** leg (`cdr.a_delay_avg_mult100` / `b_…`) |
 | `duration_min`, `duration_max` | seconds | |
 | `id_sensor` | CSV | VoIPmonitor sensor IDs |
 | `reason` | CSV / repeated | termination-reason text — case-insensitive substring, OR-ed across values; matched against both the Q.850 and the SIP-protocol reason text |
@@ -237,6 +240,32 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
 # Same, comma-separated form
 curl -fsS -H "Authorization: Bearer $TOKEN" \
   "$HOST/?caller_in=alice,bob,carol&called_in=491234567,491234568"
+```
+
+#### Quality thresholds
+
+Three minimum thresholds on the RTP quality of the call, each of them
+matching **either** leg:
+
+| Param | Unit | Column(s) | Semantics |
+|---|---|---|---|
+| `loss_min` | percent | `cdr.a_packet_loss_perc_mult1000`, `cdr.b_packet_loss_perc_mult1000` | the call matches when one of the two directions lost at least this share of its packets |
+| `jitter_min` | milliseconds | `cdr.a_avgjitter_mult10`, `cdr.b_avgjitter_mult10` | average jitter of one of the two directions |
+| `delay_min` | milliseconds | `cdr.a_delay_avg_mult100`, `cdr.b_delay_avg_mult100` | average one-way delay of one of the two directions |
+
+The A leg and the B leg are two different network paths (the caller's
+uplink and the callee's), so "which calls were bad" is one question, not
+two — a threshold matches when either direction is over the line. The
+thresholds are typed in the operator's units and converted into the
+columns' own scales (loss × 1000, jitter × 10, delay × 100), so
+`loss_min=2` is "at least 2% lost" and not "at least 0.2%".
+
+```bash
+# Calls where one direction lost more than 2% of its packets
+curl -fsS -H "Authorization: Bearer $TOKEN" "$HOST/?loss_min=2"
+
+# Calls with more than 30 ms average jitter, or a one-way delay over 200 ms
+curl -fsS -H "Authorization: Bearer $TOKEN" "$HOST/?jitter_min=30&delay_min=200"
 ```
 
 #### Termination reason
