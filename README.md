@@ -43,14 +43,16 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     export and the "all matching" batch download.
   - Multi-page selection ("tick CDRs on pages 1–3, then download all in
     one zip"), per-operator TZ override, CSV export, distinct-value dropdowns
-- **Dashboard** (`GET /dashboard`) — four charts over the same filtered CDR
-  set as the list: calls per hour (with the failed ones split out), the
-  busiest callers and callees, the distribution of the final SIP response
-  code, and the MOS + packet-loss distributions. The page takes the **same
-  query parameters as the list** and builds the **same WHERE clause**, so a
-  chart can never cover a different set of calls than the list beside it.
-  The charts are inline SVG rendered on the server — no JavaScript, no
-  second request
+- **Dashboard** (`GET /dashboard`) — charts over the same filtered CDR set
+  as the list: calls per hour (with the failed ones split out), calls per
+  sensor (the sniffing devices), the distribution of the final SIP
+  response code, and the MOS + packet-loss distributions. The busiest
+  numbers (callers / callees) sit behind a collapsed section. The page
+  takes the **same query parameters as the list** and builds the **same
+  WHERE clause**, so a chart can never cover a different set of calls than
+  the list beside it. The charts are inline SVG rendered on the server —
+  no JavaScript, no second request — and each one carries its own
+  stylesheet, so a stale `static/css/style.css` cannot grey them out
 - **Triggers** — rules of the shape "if this filter matches more than N
   calls in the last W minutes, fire". A rule is written in the **same
   query-string language as the CDR list** (`sip_code=4,5&loss_min=2`), so
@@ -523,10 +525,9 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     decoded to PCM and served as WAV (`GET /cdr/:id/audio.wav`), with the
     dynamic payload types (96-127) bound to their codec through the SDP's
     `a=rtpmap:` line
-  - **Dashboard** (`GET /dashboard`) — calls per hour, top callers and
-    callees, the SIP response-code distribution and the MOS / packet-loss
-    distributions, all drawn as inline SVG from the same WHERE clause as
-    the list
+  - **Dashboard** (`GET /dashboard`) — calls per hour, calls per sensor, the
+    SIP response-code distribution and the MOS / packet-loss distributions,
+    all drawn as inline SVG from the same WHERE clause as the list
   - **Trigger rules** — "this filter matched more than N calls in the last
     W minutes", written in the list's own query-string language, evaluated
     on a timer and logged (no mail, no webhook — the app talks to MySQL

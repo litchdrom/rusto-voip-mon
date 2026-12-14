@@ -39,7 +39,20 @@ pub struct Rank {
 /// One row of the SIP-response-code chart.
 #[derive(Debug, Clone)]
 pub struct CodeCount {
-    pub code: i32,
+    /// `cdr.lastSIPresponseNum` is a SMALLINT UNSIGNED — it must be
+    /// decoded as `u16`, not `i32` (sqlx refuses to widen the type for
+    /// us).
+    pub code: u16,
+    pub calls: i64,
+}
+
+/// One row of the calls-per-sensor chart.
+#[derive(Debug, Clone)]
+pub struct SensorCount {
+    /// `cdr.id_sensor` is a SMALLINT UNSIGNED on the FK side — the
+    /// `sensors` table itself uses INT UNSIGNED, so the join casts
+    /// through `u32`.
+    pub id_sensor: u16,
     pub calls: i64,
 }
 
@@ -188,9 +201,42 @@ pub async fn sip_code_distribution(
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let code: i32 = row.try_get("code")?;
+        let code: u16 = row.try_get("code")?;
         let calls: i64 = row.try_get("calls")?;
         out.push(CodeCount { code, calls });
+    }
+    Ok(out)
+}
+
+/// The calls per sensor — the sniffing devices the calls came from.
+///
+/// This is the chart an operator reads when one probe (or one trunk
+/// behind it) starts misbehaving: the traffic that vanished or the
+/// errors that appeared are both visible here.
+pub async fn calls_per_sensor(
+    pool: &MySqlPool,
+    f: &NormalizedFilters,
+    ip_shape: IpColumnShape,
+    op_tz_secs: i32,
+    db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
+    limit: u32,
+) -> Result<Vec<SensorCount>, sqlx::Error> {
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
+    let where_sql = with_extra(&where_sql, "cdr.id_sensor IS NOT NULL");
+    let sql = format!(
+        "SELECT cdr.id_sensor AS id_sensor, COUNT(*) AS calls \
+         FROM {} {where_sql} GROUP BY id_sensor ORDER BY calls DESC LIMIT ?",
+        cdr_from_clause(reason_schema)
+    );
+    let q = crate::bind_filters!(sqlx::query(&sql), &binds).bind(limit);
+    let rows = q.fetch_all(pool).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_sensor: u16 = row.try_get("id_sensor")?;
+        let calls: i64 = row.try_get("calls")?;
+        out.push(SensorCount { id_sensor, calls });
     }
     Ok(out)
 }

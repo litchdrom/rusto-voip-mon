@@ -203,13 +203,18 @@ calls the list would show.
 | Chart | What it shows |
 |---|---|
 | Calls per hour | the call volume per hour, with the calls that ended on a SIP response of 4xx or worse split out |
-| Top callers / top callees | the busiest numbers, by call count, with the talk time beside them |
+| Calls per sensor | the calls per sniffing device (`cdr.id_sensor`), named from the `sensors` table |
 | Final SIP response code | the distribution of `cdr.lastSIPresponseNum` |
 | MOS distribution | the call MOS in fixed buckets (`4.5+`, `4.0-4.4`, `3.5-3.9`, `3.0-3.4`, `<3.0`, `n/a`) |
 | Packet loss (worse leg) | the worse of the two legs, in buckets (`0%`, `<1%`, `1-5%`, `5-20%`, `20%+`) |
 
+The busiest numbers (top callers / top callees) sit behind a collapsed
+"Top numbers" section — they are interesting, but not on every shift.
+
 The response is HTML: the charts are inline SVG, rendered on the server, so
-the page needs no JavaScript and no second request.
+the page needs no JavaScript and no second request. Each SVG carries its
+own stylesheet and every colour has a literal fallback, so the charts
+stay legible even when the served `static/css/style.css` is out of date.
 
 ```bash
 # The dashboard for the calls that lost more than 2% of their packets

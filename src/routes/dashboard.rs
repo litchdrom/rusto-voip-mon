@@ -25,6 +25,9 @@ const TOP_N: usize = 8;
 /// How many SIP codes the code chart shows.
 const TOP_CODES: usize = 10;
 
+/// How many sensors the per-sensor chart shows.
+const TOP_SENSORS: usize = 10;
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 pub struct DashboardTemplate {
@@ -38,11 +41,9 @@ pub struct DashboardTemplate {
     pub callers_svg: String,
     pub callees_svg: String,
     pub codes_svg: String,
+    pub sensors_svg: String,
     pub mos_svg: String,
     pub loss_svg: String,
-    pub calls_legend: String,
-    pub mos_legend: String,
-    pub loss_legend: String,
     /// The configured trigger rules.
     pub trigger_rules: Vec<TriggerRuleView>,
     /// The firings, newest first.
@@ -81,7 +82,7 @@ pub async fn dashboard(
     // Every aggregate runs on the same WHERE clause, in parallel, each
     // capped by the query timeout. A failing aggregate degrades to an
     // empty chart — the rest of the page still works.
-    let (time_r, callers_r, callees_r, codes_r, mos_r, loss_r) = tokio::join!(
+    let (time_r, callers_r, callees_r, codes_r, sensors_r, mos_r, loss_r) = tokio::join!(
         crate::error::with_query_timeout(
             timeout,
             stats::calls_over_time(
@@ -133,6 +134,18 @@ pub async fn dashboard(
         ),
         crate::error::with_query_timeout(
             timeout,
+            stats::calls_per_sensor(
+                &state.pool,
+                &normalized,
+                ip_shape,
+                op_tz,
+                db_tz,
+                &reason_schema,
+                TOP_SENSORS as u32,
+            ),
+        ),
+        crate::error::with_query_timeout(
+            timeout,
             stats::mos_distribution(&state.pool, &normalized, ip_shape, op_tz, db_tz, &reason_schema),
         ),
         crate::error::with_query_timeout(
@@ -146,6 +159,7 @@ pub async fn dashboard(
     let callers = or_empty(callers_r, "top callers", &mut query_error);
     let callees = or_empty(callees_r, "top callees", &mut query_error);
     let codes = or_empty(codes_r, "SIP response codes", &mut query_error);
+    let sensors = or_empty(sensors_r, "calls per sensor", &mut query_error);
     let mos = or_empty(mos_r, "MOS distribution", &mut query_error);
     let loss = or_empty(loss_r, "loss distribution", &mut query_error);
 
@@ -167,25 +181,21 @@ pub async fn dashboard(
             )),
         );
     }
-    let calls_over_time_svg = chart::column_chart("Calls per hour", &columns, "calls", 980, 240);
-    let calls_legend = chart::legend(&[
-        (chart::DANGER, "failed (final SIP code 4xx+)"),
-        (chart::ACCENT, "answered"),
-    ]);
+    let calls_over_time_svg = chart::column_chart(
+        "Calls per hour",
+        &columns,
+        "calls",
+        &[
+            (chart::DANGER, "failed (final SIP code 4xx+)"),
+            (chart::ACCENT, "answered"),
+        ],
+        980,
+        260,
+    );
 
     // --- top callers / callees.
-    let callers_svg = chart::bar_chart(
-        "Top callers",
-        &rankers(&callers),
-        480,
-        24,
-    );
-    let callees_svg = chart::bar_chart(
-        "Top callees",
-        &rankers(&callees),
-        480,
-        24,
-    );
+    let callers_svg = chart::bar_chart("Top callers", &rankers(&callers), &[], 480, 24);
+    let callees_svg = chart::bar_chart("Top callees", &rankers(&callees), &[], 480, 24);
 
     // --- SIP response codes.
     let code_bars: Vec<Bar> = codes
@@ -194,32 +204,65 @@ pub async fn dashboard(
             Bar::new(c.code.to_string(), c.calls as f64, sip_code_color(c.code))
         })
         .collect();
-    let codes_svg = chart::bar_chart("Final SIP response code", &code_bars, 480, 24);
+    let codes_svg = chart::bar_chart("Final SIP response code", &code_bars, &[], 480, 24);
+
+    // --- calls per sensor. The names live in the `sensors` table; a
+    // sensor without a name (or an install whose sensors table has no
+    // name column) falls back to its id.
+    let sensor_names = sensor_name_map(&state).await;
+    let sensor_bars: Vec<Bar> = sensors
+        .iter()
+        .map(|s| {
+            let name = sensor_names
+                .get(&(s.id_sensor as u32))
+                .cloned()
+                .unwrap_or_default();
+            let label = if name.is_empty() {
+                format!("sensor {}", s.id_sensor)
+            } else {
+                name
+            };
+            Bar::new(label, s.calls as f64, chart::ACCENT)
+        })
+        .collect();
+    let sensors_svg = chart::bar_chart("Calls per sensor", &sensor_bars, &[], 480, 24);
 
     // --- quality: MOS and loss histograms.
     let mos_columns: Vec<Column> = mos
         .iter()
         .map(|b| Column::single(b.label.clone(), b.calls as f64, mos_color(&b.label)))
         .collect();
-    let mos_svg = chart::column_chart("MOS distribution", &mos_columns, "calls", 480, 220);
-    let mos_legend = chart::legend(&[
-        (chart::SUCCESS, "good (4.5+)"),
-        (chart::ACCENT, "acceptable"),
-        (chart::WARN, "poor"),
-        (chart::DANGER, "bad (under 3.0)"),
-    ]);
+    let mos_svg = chart::column_chart(
+        "MOS distribution",
+        &mos_columns,
+        "calls",
+        &[
+            (chart::SUCCESS, "good (4.5+)"),
+            (chart::ACCENT, "acceptable"),
+            (chart::WARN, "poor"),
+            (chart::DANGER, "bad (under 3.0)"),
+        ],
+        480,
+        240,
+    );
 
     let loss_columns: Vec<Column> = loss
         .iter()
         .map(|b| Column::single(b.label.clone(), b.calls as f64, loss_color(&b.label)))
         .collect();
-    let loss_svg = chart::column_chart("Packet loss (worse leg)", &loss_columns, "calls", 480, 220);
-    let loss_legend = chart::legend(&[
-        (chart::SUCCESS, "clean"),
-        (chart::ACCENT, "under 1%"),
-        (chart::WARN, "1-5%"),
-        (chart::DANGER, "over 5%"),
-    ]);
+    let loss_svg = chart::column_chart(
+        "Packet loss (worse leg)",
+        &loss_columns,
+        "calls",
+        &[
+            (chart::SUCCESS, "clean"),
+            (chart::ACCENT, "under 1%"),
+            (chart::WARN, "1-5%"),
+            (chart::DANGER, "over 5%"),
+        ],
+        480,
+        240,
+    );
 
     // --- triggers.
     let (trigger_rules, trigger_events) = {
@@ -249,11 +292,9 @@ pub async fn dashboard(
         callers_svg,
         callees_svg,
         codes_svg,
+        sensors_svg,
         mos_svg,
         loss_svg,
-        calls_legend,
-        mos_legend,
-        loss_legend,
         trigger_rules,
         trigger_events,
         triggers_enabled: state.config.triggers_file.is_some(),
@@ -297,6 +338,24 @@ fn or_empty<T>(
     }
 }
 
+/// The sensor names, keyed by sensor id.
+///
+/// The `sensors` table is small (one row per probe), and a failure to
+/// read it must not take the dashboard down — the chart then shows the
+/// sensor ids instead of the names.
+async fn sensor_name_map(state: &AppState) -> std::collections::HashMap<u32, String> {
+    match crate::sensors::list_all(&state.pool, &state.sensor_schema).await {
+        Ok(list) => list
+            .into_iter()
+            .map(|s| (s.id_sensor, s.name.unwrap_or_default()))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = ?e, "could not read the sensor names");
+            std::collections::HashMap::new()
+        }
+    }
+}
+
 /// The rows of a top-numbers chart.
 fn rankers(rows: &[stats::Rank]) -> Vec<Bar> {
     rows.iter()
@@ -309,7 +368,7 @@ fn rankers(rows: &[stats::Rank]) -> Vec<Bar> {
 
 /// The colour of a SIP response code — green for the successes, red
 /// for the failures, amber for the redirects.
-fn sip_code_color(code: i32) -> &'static str {
+fn sip_code_color(code: u16) -> &'static str {
     match code {
         100..=299 => chart::SUCCESS,
         300..=399 => chart::WARN,
@@ -436,15 +495,36 @@ mod dashboard_render_tests {
             user: None,
             scope: "2026-09-25 00:00 → 2026-09-25 23:59 · loss ≥ 2%".to_string(),
             list_url: "/?loss_min=2".to_string(),
-            calls_over_time_svg: chart::column_chart("Calls per hour", &columns, "calls", 980, 240),
-            callers_svg: chart::bar_chart("Top callers", &bars, 480, 24),
-            callees_svg: chart::bar_chart("Top callees", &bars, 480, 24),
-            codes_svg: chart::bar_chart("Final SIP response code", &code_bars, 480, 24),
-            mos_svg: chart::column_chart("MOS distribution", &buckets, "calls", 480, 220),
-            loss_svg: chart::column_chart("Packet loss (worse leg)", &buckets, "calls", 480, 220),
-            calls_legend: chart::legend(&[(chart::DANGER, "failed"), (chart::ACCENT, "answered")]),
-            mos_legend: chart::legend(&[(chart::SUCCESS, "good")]),
-            loss_legend: chart::legend(&[(chart::WARN, "1-5%")]),
+            calls_over_time_svg: chart::column_chart(
+                "Calls per hour",
+                &columns,
+                "calls",
+                &[(chart::DANGER, "failed (final SIP code 4xx+)"), (chart::ACCENT, "answered")],
+                980,
+                260,
+            ),
+            callers_svg: chart::bar_chart("Top callers", &bars, &[], 480, 24),
+            callees_svg: chart::bar_chart("Top callees", &bars, &[], 480, 24),
+            codes_svg: chart::bar_chart("Final SIP response code", &code_bars, &[], 480, 24),
+            sensors_svg: chart::bar_chart("Calls per sensor", &code_bars, &[], 480, 24),
+            mos_svg: chart::column_chart(
+                "MOS distribution",
+                &buckets,
+                "calls",
+                &[(chart::SUCCESS, "good (4.5+)"), (chart::ACCENT, "acceptable"),
+                  (chart::WARN, "poor"), (chart::DANGER, "bad (under 3.0)")],
+                480,
+                240,
+            ),
+            loss_svg: chart::column_chart(
+                "Packet loss (worse leg)",
+                &buckets,
+                "calls",
+                &[(chart::SUCCESS, "clean"), (chart::ACCENT, "under 1%"),
+                  (chart::WARN, "1-5%"), (chart::DANGER, "over 5%")],
+                480,
+                240,
+            ),
             trigger_rules: vec![crate::triggers::TriggerRuleView {
                 name: "Failed calls".to_string(),
                 query: "sip_code=4,5".to_string(),
@@ -475,6 +555,7 @@ mod dashboard_render_tests {
         assert!(html.contains("<svg"), "the charts must be inline SVG: {html}");
         assert!(html.contains("Top callers"), "got: {html}");
         assert!(html.contains("+15551234567"), "got: {html}");
+        assert!(html.contains("Calls per sensor"), "got: {html}");
     }
 
     /// The trigger panel lists the rules and what fired.
@@ -486,6 +567,7 @@ mod dashboard_render_tests {
         assert!(html.contains("2026-09-25 14:30:00"), "got: {html}");
         assert!(html.contains("15 min"), "got: {html}");
     }
+
 
 
     /// The scope line says which calls the charts cover — a chart

@@ -950,7 +950,10 @@ table.rtp-audio th {
   color: var(--accent);
 }
 
-/* --- Dashboard -------------------------------------------------------- */
+/* The dashboard's own styles live in templates/dashboard.html — the page
+   must not depend on this file being current, because the stylesheet
+   is served from disk while the HTML comes from the binary. The charts
+   carry their styles inside the SVG for the same reason. */
 
 .dash {
   display: flex;

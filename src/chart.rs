@@ -5,15 +5,34 @@
 //! numbers live in the markup — a screenshot, a copy-paste or a screen
 //! reader all see them.
 //!
-//! Colours are the app's CSS custom properties, so a chart follows the
-//! theme instead of hard-coding hex values.
+//! **Every chart carries its own stylesheet.** The page's CSS is
+//! served from disk while the HTML comes from the binary, so a stale
+//! `style.css` on the server must not be able to turn the charts into
+//! grey mush. The rules therefore live inside the `<svg>` element and
+//! every colour carries a fallback, so a chart stays legible even when
+//! the page stylesheet is missing or out of date.
 
-/// Palette — the CSS custom properties of the app's dark theme.
-pub const ACCENT: &str = "var(--accent)";
-pub const DANGER: &str = "var(--danger)";
-pub const WARN: &str = "var(--warn)";
-pub const SUCCESS: &str = "var(--success)";
-pub const MUTED: &str = "var(--fg-muted)";
+/// Palette — the app's CSS custom properties, with a literal fallback
+/// so the chart reads correctly even without the stylesheet.
+pub const ACCENT: &str = "var(--accent, #4a9eff)";
+pub const DANGER: &str = "var(--danger, #ff5470)";
+pub const WARN: &str = "var(--warn, #fbbf24)";
+pub const SUCCESS: &str = "var(--success, #4ade80)";
+pub const MUTED: &str = "var(--fg-muted, #8a93a6)";
+
+/// The chart's own stylesheet, embedded in every SVG.
+fn svg_style() -> &'static str {
+    "<style>\
+     .ch-title{fill:var(--fg,#e6e9ef);font-size:14px;font-weight:600}\
+     .ch-axis{fill:var(--fg,#e6e9ef);opacity:.72;font-size:11px}\
+     .ch-label{fill:var(--fg,#e6e9ef);opacity:.82;font-size:11px}\
+     .ch-value{fill:var(--fg,#e6e9ef);font-size:11px}\
+     .ch-legend-text{fill:var(--fg,#e6e9ef);opacity:.8;font-size:11px}\
+     .ch-grid{stroke:var(--border,#2a3142);stroke-width:1}\
+     .ch-plot{fill:var(--bg-elev-2,#232938)}\
+     .ch-track{fill:var(--bg-elev-2,#232938)}\
+     </style>"
+}
 
 /// A stacked segment of a column (stacked bottom-up).
 #[derive(Debug, Clone)]
@@ -43,12 +62,6 @@ impl Column {
         }
     }
 
-    /// Attach a hover tooltip to the column.
-    pub fn with_title(mut self, title: impl Into<String>) -> Self {
-        self.title = title.into();
-        self
-    }
-
     /// A column with two stacked segments (e.g. failed + successful).
     pub fn stacked(
         label: impl Into<String>,
@@ -69,6 +82,12 @@ impl Column {
                 },
             ],
         }
+    }
+
+    /// Attach a hover tooltip to the column.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
     }
 
     /// The column's full height.
@@ -160,26 +179,55 @@ fn nice_max(v: f64) -> f64 {
     step * base
 }
 
+/// The legend row, drawn inside the SVG so it cannot be separated
+/// from the chart it explains.
+fn svg_legend(items: &[(&str, &str)], y: f64) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<g>");
+    let mut x = 4.0f64;
+    for (color, label) in items {
+        out.push_str(&format!(
+            "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{color}\"/>",
+            y - 9.0
+        ));
+        out.push_str(&format!(
+            "<text class=\"ch-legend-text\" x=\"{:.1}\" y=\"{y:.1}\">{}</text>",
+            x + 15.0,
+            esc(label)
+        ));
+        // A rough advance width — 11px text averages ~6.2px a glyph.
+        x += 15.0 + label.chars().count() as f64 * 6.2 + 20.0;
+    }
+    out.push_str("</g>");
+    out
+}
+
 /// A vertical column chart with an optional stack per column.
 ///
 /// * `y_suffix` is appended to the top axis label ("calls", "%", …).
 /// * X labels are thinned out when the columns are too narrow to carry
 ///   them — a 24-hour chart shows every other hour instead of a smear
 ///   of overlapping text.
+/// * `legend` is drawn inside the SVG, under the plot.
 pub fn column_chart(
     title: &str,
     columns: &[Column],
     y_suffix: &str,
+    legend: &[(&str, &str)],
     width: u32,
     height: u32,
 ) -> String {
-    const LEFT: u32 = 48;
-    const RIGHT: u32 = 12;
-    const TOP: u32 = 34;
+    const LEFT: u32 = 52;
+    const RIGHT: u32 = 14;
+    const TOP: u32 = 38;
     const BOTTOM: u32 = 30;
+    const LEGEND_H: u32 = 26;
 
+    let legend_h = if legend.is_empty() { 0 } else { LEGEND_H };
     let plot_w = width.saturating_sub(LEFT + RIGHT).max(1);
-    let plot_h = height.saturating_sub(TOP + BOTTOM).max(1);
+    let plot_h = height.saturating_sub(TOP + BOTTOM + legend_h).max(1);
     let max = columns.iter().map(|c| c.total()).fold(0.0f64, f64::max);
     let top = nice_max(max);
 
@@ -189,9 +237,16 @@ pub fn column_chart(
          preserveAspectRatio=\"xMidYMid meet\" xmlns=\"http://www.w3.org/2000/svg\">",
         esc(title)
     ));
+    svg.push_str(svg_style());
     svg.push_str(&format!(
-        "<text class=\"chart-title\" x=\"{LEFT}\" y=\"18\">{}</text>",
+        "<text class=\"ch-title\" x=\"{LEFT}\" y=\"20\">{}</text>",
         esc(title)
+    ));
+
+    // The plot area — a shade lighter than the card, so the gridlines
+    // and the columns have something to sit on.
+    svg.push_str(&format!(
+        "<rect class=\"ch-plot\" x=\"{LEFT}\" y=\"{TOP}\" width=\"{plot_w}\" height=\"{plot_h}\" rx=\"4\"/>"
     ));
 
     // Gridlines + the value axis.
@@ -199,7 +254,7 @@ pub fn column_chart(
         let frac = i as f64 / 4.0;
         let y = TOP as f64 + plot_h as f64 * (1.0 - frac);
         svg.push_str(&format!(
-            "<line class=\"chart-gridline\" x1=\"{LEFT}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
+            "<line class=\"ch-grid\" x1=\"{LEFT}\" y1=\"{y:.1}\" x2=\"{}\" y2=\"{y:.1}\"/>",
             LEFT + plot_w
         ));
         let label = if i == 4 && !y_suffix.is_empty() {
@@ -208,9 +263,9 @@ pub fn column_chart(
             fmt_num(top * frac)
         };
         svg.push_str(&format!(
-            "<text class=\"chart-axis\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
-            LEFT - 6,
-            y + 3.5,
+            "<text class=\"ch-axis\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
+            LEFT - 8,
+            y + 4.0,
             esc(&label)
         ));
     }
@@ -225,10 +280,7 @@ pub fn column_chart(
         // A <title> inside the column group is the hover tooltip —
         // the browser shows it without a line of JavaScript.
         if !col.title.is_empty() {
-            svg.push_str(&format!(
-                "<g><title>{}</title>",
-                esc(&col.title)
-            ));
+            svg.push_str(&format!("<g><title>{}</title>", esc(&col.title)));
         }
         for seg in &col.segments {
             let h = if top > 0.0 {
@@ -250,10 +302,10 @@ pub fn column_chart(
             ));
         }
         // The value on top of the column, when there is room for it.
-        if col_w >= 24.0 && col.total() > 0.0 {
+        if col_w >= 26.0 && col.total() > 0.0 {
             svg.push_str(&format!(
-                "<text class=\"chart-value\" x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
-                y - 4.0,
+                "<text class=\"ch-value\" x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
+                y - 5.0,
                 esc(&fmt_num(col.total()))
             ));
         }
@@ -263,7 +315,7 @@ pub fn column_chart(
     }
 
     // X labels — thinned out so they never overlap.
-    let min_label_w = 34.0;
+    let min_label_w = 38.0;
     let step = ((min_label_w / col_w).ceil() as usize).max(1);
     for (i, col) in columns.iter().enumerate() {
         if i % step != 0 {
@@ -271,28 +323,39 @@ pub fn column_chart(
         }
         let cx = LEFT as f64 + col_w * (i as f64 + 0.5);
         svg.push_str(&format!(
-            "<text class=\"chart-axis\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
-            TOP + plot_h + 16,
+            "<text class=\"ch-axis\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+            TOP + plot_h + 18,
             esc(&col.label)
         ));
     }
 
+    if legend_h > 0 {
+        svg.push_str(&svg_legend(legend, (height - 8) as f64));
+    }
     svg.push_str("</svg>");
     svg
 }
 
-/// A horizontal bar chart — the shape that fits phone numbers and SIP
-/// codes, where the label matters more than the shape.
+/// A horizontal bar chart — the shape that fits phone numbers, sensor
+/// names and SIP codes, where the label matters more than the shape.
 ///
 /// The height follows the number of rows, so the caller only picks the
 /// row height.
-pub fn bar_chart(title: &str, bars: &[Bar], width: u32, row_h: u32) -> String {
+pub fn bar_chart(
+    title: &str,
+    bars: &[Bar],
+    legend: &[(&str, &str)],
+    width: u32,
+    row_h: u32,
+) -> String {
     const LABEL_W: u32 = 150;
     const RIGHT: u32 = 70;
-    const TOP: u32 = 34;
+    const TOP: u32 = 38;
     const BOTTOM: u32 = 12;
+    const LEGEND_H: u32 = 26;
 
-    let height = TOP + rows_len(bars) * row_h + BOTTOM;
+    let legend_h = if legend.is_empty() { 0 } else { LEGEND_H };
+    let height = TOP + rows_len(bars) * row_h + BOTTOM + legend_h;
     let plot_x = LABEL_W + 10;
     let plot_w = width.saturating_sub(plot_x + RIGHT).max(10);
     let max = bars.iter().map(|b| b.value).fold(0.0f64, f64::max);
@@ -304,8 +367,9 @@ pub fn bar_chart(title: &str, bars: &[Bar], width: u32, row_h: u32) -> String {
          preserveAspectRatio=\"xMidYMid meet\" xmlns=\"http://www.w3.org/2000/svg\">",
         esc(title)
     ));
+    svg.push_str(svg_style());
     svg.push_str(&format!(
-        "<text class=\"chart-title\" x=\"4\" y=\"18\">{}</text>",
+        "<text class=\"ch-title\" x=\"4\" y=\"20\">{}</text>",
         esc(title)
     ));
 
@@ -319,14 +383,14 @@ pub fn bar_chart(title: &str, bars: &[Bar], width: u32, row_h: u32) -> String {
         };
         // The label on the left, right-aligned against the bars.
         svg.push_str(&format!(
-            "<text class=\"chart-label\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
+            "<text class=\"ch-label\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
             LABEL_W,
             y as f64 + bar_h as f64 / 2.0 + 4.0,
             esc(&truncate(&bar.label, 22))
         ));
         // A faint track, so a zero-value row still reads as a row.
         svg.push_str(&format!(
-            "<rect x=\"{plot_x}\" y=\"{y}\" width=\"{plot_w}\" height=\"{bar_h}\" fill=\"var(--bg-elev-2)\" rx=\"3\"/>"
+            "<rect class=\"ch-track\" x=\"{plot_x}\" y=\"{y}\" width=\"{plot_w}\" height=\"{bar_h}\" rx=\"3\"/>"
         ));
         if w > 0.0 {
             svg.push_str(&format!(
@@ -340,32 +404,22 @@ pub fn bar_chart(title: &str, bars: &[Bar], width: u32, row_h: u32) -> String {
             text.push_str(&format!(" \u{b7} {}", bar.note));
         }
         svg.push_str(&format!(
-            "<text class=\"chart-value\" x=\"{:.1}\" y=\"{:.1}\">{}</text>",
-            plot_x as f64 + w + 6.0,
+            "<text class=\"ch-value\" x=\"{:.1}\" y=\"{:.1}\">{}</text>",
+            plot_x as f64 + w + 8.0,
             y as f64 + bar_h as f64 / 2.0 + 4.0,
             esc(&text)
         ));
     }
 
+    if legend_h > 0 {
+        svg.push_str(&svg_legend(legend, (height - 8) as f64));
+    }
     svg.push_str("</svg>");
     svg
 }
 
 fn rows_len(bars: &[Bar]) -> u32 {
     bars.len().max(1) as u32
-}
-
-/// A legend row — a swatch and a label per series.
-pub fn legend(items: &[(&str, &str)]) -> String {
-    let mut out = String::from("<div class=\"chart-legend\">");
-    for (color, label) in items {
-        out.push_str(&format!(
-            "<span class=\"lg-item\"><span class=\"lg-swatch\" style=\"background:{color}\"></span>{}</span>",
-            esc(label)
-        ));
-    }
-    out.push_str("</div>");
-    out
 }
 
 #[cfg(test)]
@@ -400,12 +454,42 @@ mod tests {
             Column::single("00:00", 3.0, ACCENT),
             Column::single("01:00", 7.0, ACCENT),
         ];
-        let svg = column_chart("Calls", &cols, "calls", 480, 200);
+        let svg = column_chart("Calls", &cols, "calls", &[], 480, 200);
         assert!(svg.starts_with("<svg "), "got: {svg}");
         assert!(svg.contains("Calls"), "got: {svg}");
         assert!(svg.contains("00:00"), "got: {svg}");
         assert!(svg.contains(">7<"), "the column value must be on the chart: {svg}");
         assert!(svg.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn every_chart_carries_its_own_stylesheet() {
+        // The stylesheet is served from disk, the HTML from the binary —
+        // a stale style.css must not be able to grey out the charts.
+        let cols = vec![Column::single("00:00", 3.0, ACCENT)];
+        let svg = column_chart("Calls", &cols, "calls", &[], 480, 200);
+        assert!(svg.contains("<style>"), "the chart must carry its styles: {svg}");
+        assert!(svg.contains(".ch-title"), "got: {svg}");
+        // And the colours carry a fallback, so the chart reads even
+        // with no stylesheet at all.
+        assert!(svg.contains("var(--fg,#e6e9ef)"), "got: {svg}");
+    }
+
+    #[test]
+    fn the_legend_is_drawn_inside_the_svg() {
+        let cols = vec![Column::single("00:00", 3.0, ACCENT)];
+        let svg = column_chart(
+            "Calls",
+            &cols,
+            "calls",
+            &[(DANGER, "failed"), (ACCENT, "answered")],
+            480,
+            200,
+        );
+        assert!(svg.contains("failed"), "got: {svg}");
+        assert!(svg.contains("answered"), "got: {svg}");
+        // The swatches are rectangles inside the SVG, not HTML spans.
+        assert!(svg.contains("<rect x=\"4.0\""), "got: {svg}");
     }
 
     #[test]
@@ -420,7 +504,7 @@ mod tests {
             Bar::new("+15551234567", 12.0, ACCENT).with_note("4m"),
             Bar::new("+15559876543", 3.0, MUTED),
         ];
-        let svg = bar_chart("Top callers", &bars, 480, 22);
+        let svg = bar_chart("Top callers", &bars, &[], 480, 22);
         assert!(svg.contains("Top callers"), "got: {svg}");
         assert!(svg.contains("+15551234567"), "got: {svg}");
         assert!(svg.contains("12 \u{b7} 4m"), "got: {svg}");
@@ -428,7 +512,7 @@ mod tests {
 
     #[test]
     fn an_empty_chart_still_renders() {
-        let svg = column_chart("Nothing", &[], "calls", 480, 200);
+        let svg = column_chart("Nothing", &[], "calls", &[], 480, 200);
         assert!(svg.starts_with("<svg "));
         assert!(svg.ends_with("</svg>"));
     }
