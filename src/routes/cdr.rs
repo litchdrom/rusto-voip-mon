@@ -132,6 +132,12 @@ pub struct CdrListTemplate {
     pub has_prev: bool,
     pub filters: FiltersView,
     pub distinct: DistinctView,
+    /// The sensor label of every row, in the same order as `cdrs` —
+    /// the name with the id, so a bare number is never the only thing
+    /// on screen.
+    pub sensor_labels: Vec<String>,
+    /// The "Sensor ID(s)" filter chips, labelled with the sensor name.
+    pub sensor_chips: Vec<SensorChip>,
     pub export_url: String,
     /// The dashboard with the same filter applied — so the charts
     /// cover exactly the calls the list shows.
@@ -188,6 +194,37 @@ pub struct DistinctView {
     pub reasons: Vec<DistinctItem>,
     /// Total selected across all fields, for the header badge.
     pub total_selected: usize,
+}
+
+/// The "Sensor ID(s)" filter chips — the id, which is what the
+/// filter matches on, and the sensor's name, so the operator can tell
+/// the probes apart.
+fn sensor_chips(distinct: &DistinctView, names: &HashMap<u16, String>) -> Vec<SensorChip> {
+    distinct
+        .sensor_ids
+        .iter()
+        .map(|item| SensorChip {
+            id: item.value.clone(),
+            label: match item.value.parse::<u16>() {
+                Ok(id) => crate::sensors::display(id, names),
+                Err(_) => item.value.clone(),
+            },
+            is_checked: item.is_checked,
+        })
+        .collect()
+}
+
+/// One chip in the "Sensor ID(s)" filter.
+///
+/// The checkbox's value is the id — that is what the filter
+/// matches on — but the label carries the sensor's name as well.
+#[derive(Debug, Clone)]
+pub struct SensorChip {
+    /// The id, as the checkbox's value.
+    pub id: String,
+    /// The sensor name with the id.
+    pub label: String,
+    pub is_checked: bool,
 }
 
 /// One distinct value with an `is_checked` flag for the checkbox widget.
@@ -562,6 +599,17 @@ pub async fn cdr_list(
         &normalized.reason_patterns,
     );
 
+    // The sensor names, so a bare number is never the only thing on
+    // screen: the list column and the filter chips both carry the
+    // name next to the id.
+    let sensor_names = crate::sensors::name_map(&state.pool, &state.sensor_schema).await;
+    let sensor_labels: Vec<String> = page
+        .rows
+        .iter()
+        .map(|c| crate::sensors::display(c.id_sensor.unwrap_or(0), &sensor_names))
+        .collect();
+    let sensor_chips = sensor_chips(&distinct, &sensor_names);
+
     // These four URLs are built server-side and handed to the template
     // as ready-made hrefs, so they need the base path here — the
     // template's `{{ base_path }}` interpolation only covers the URLs
@@ -630,6 +678,8 @@ pub async fn cdr_list(
         has_prev,
         filters: view,
         distinct,
+        sensor_labels,
+        sensor_chips,
         export_url,
         dashboard_url,
         pcap_zip_all_url,
@@ -6009,7 +6059,22 @@ mod list_render_tests {
     }
 
     fn render(rows: Vec<CdrSummary>, filters: FiltersView, distinct: DistinctView) -> String {
+        render_with_sensor_names(rows, filters, distinct, &HashMap::new())
+    }
+
+    /// The same page, with the sensor names known.
+    fn render_with_sensor_names(
+        rows: Vec<CdrSummary>,
+        filters: FiltersView,
+        distinct: DistinctView,
+        names: &HashMap<u16, String>,
+    ) -> String {
         let flags = vec![false; rows.len()];
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|c| crate::sensors::display(c.id_sensor.unwrap_or(0), names))
+            .collect();
+        let chips = sensor_chips(&distinct, names);
         let tmpl = CdrListTemplate {
             base_path: String::new(),
             user: None,
@@ -6020,6 +6085,8 @@ mod list_render_tests {
             has_prev: false,
             filters,
             distinct,
+            sensor_labels: labels,
+            sensor_chips: chips,
             export_url: String::new(),
             dashboard_url: String::new(),
             pcap_zip_all_url: String::new(),
@@ -6036,6 +6103,32 @@ mod list_render_tests {
         tmpl.render().expect("the list template must render")
     }
 
+    /// The sensor column shows the sensor's name, not a bare number —
+    /// the operator has to be able to tell the probes apart.
+    #[test]
+    fn the_sensor_column_shows_the_sensor_name() {
+        let mut s = mk_summary();
+        s.id_sensor = Some(3);
+        let mut names = HashMap::new();
+        names.insert(3u16, "probe-north".to_string());
+        let html = render_with_sensor_names(
+            vec![s],
+            FiltersView::default(),
+            DistinctView::default(),
+            &names,
+        );
+        assert!(html.contains("probe-north (3)"), "got: {html}");
+    }
+
+    /// A sensor without a name still reads as a sensor, not as a number.
+    #[test]
+    fn a_sensor_without_a_name_falls_back_to_its_id() {
+        let mut s = mk_summary();
+        s.id_sensor = Some(3);
+        let html = render(vec![s], FiltersView::default(), DistinctView::default());
+        assert!(html.contains("sensor 3"), "got: {html}");
+    }
+
     /// The media column shows the two RTP endpoints — the hosts that
     /// actually carried the audio, which are not the hosts that
     /// carried the signalling.
@@ -6049,6 +6142,30 @@ mod list_render_tests {
         assert!(
             html.contains("192.168.5.10 &rarr; 192.168.5.11"),
             "got: {html}"
+        );
+    }
+
+    /// The "Sensor ID(s)" filter chips carry the sensor's name <<EM>> but
+    /// the checkbox still matches on the id.
+    #[test]
+    fn the_sensor_chips_carry_the_sensor_name() {
+        let mut d = DistinctView::default();
+        d.sensor_ids = vec![DistinctItem {
+            value: "3".to_string(),
+            is_checked: false,
+        }];
+        let mut names = HashMap::new();
+        names.insert(3u16, "probe-north".to_string());
+        let html = render_with_sensor_names(
+            Vec::new(),
+            FiltersView::default(),
+            d,
+            &names,
+        );
+        assert!(html.contains("probe-north (3)"), "got: {html}");
+        assert!(
+            html.contains("name=\"id_sensor\" value=\"3\""),
+            "the filter still matches on the id: {html}"
         );
     }
 
@@ -6098,6 +6215,7 @@ mod list_render_tests {
         assert!(html.contains("name=\"jitter_min\""), "got: {html}");
         assert!(html.contains("name=\"delay_min\""), "got: {html}");
     }
+
 
     /// The empty-state row must span exactly as many columns as the
     /// header has. Adding a column without touching the colspan

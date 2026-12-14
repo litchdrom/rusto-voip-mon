@@ -303,7 +303,7 @@ pub async fn dashboard(
     let cells = or_empty(cell_r, "codes per sensor", &mut query_error);
 
     // --- calls per hour, stacked by sensor (or by outcome).
-    let sensor_names = sensor_name_map(&state).await;
+    let sensor_names = crate::sensors::name_map(&state.pool, &state.sensor_schema).await;
     let sensor_totals = sensor_totals(&time);
     let stack_mode = parse_stack_mode(params.first("stack").as_deref());
     let sensor_selection = parse_sensor_selection(&params);
@@ -484,7 +484,9 @@ pub async fn dashboard(
             .into_iter()
             .map(|(id, calls)| SensorChoice {
                 id,
-                label: sensor_label(id, &sensor_names),
+                // The name and the id — the operator has to map a
+                // name back to a probe in VoIPmonitor.
+                label: crate::sensors::display(id, &sensor_names),
                 calls,
                 checked: shown.contains(&id),
             })
@@ -845,23 +847,6 @@ fn build_codes_heatmap(
 }
 
 /// The sensor names, keyed by sensor id.
-///
-/// The `sensors` table is small (one row per probe), and a failure to
-/// read it must not take the dashboard down — the chart then shows the
-/// sensor ids instead of the names.
-async fn sensor_name_map(state: &AppState) -> HashMap<u16, String> {
-    match crate::sensors::list_all(&state.pool, &state.sensor_schema).await {
-        Ok(list) => list
-            .into_iter()
-            .map(|s| (s.id_sensor as u16, s.name.unwrap_or_default()))
-            .collect(),
-        Err(e) => {
-            tracing::warn!(error = ?e, "could not read the sensor names");
-            HashMap::new()
-        }
-    }
-}
-
 /// The rows of a top-numbers chart.
 fn rankers(rows: &[stats::Rank]) -> Vec<Bar> {
     rows.iter()
@@ -1124,6 +1109,7 @@ mod dashboard_render_tests {
         let end = rest.find('"').expect("the viewBox must carry a height");
         rest[..end].parse().expect("the height must be a number")
     }
+
 
 
     /// The dashboard page must render — a template error is a 500

@@ -211,6 +211,13 @@ calls the list would show.
 The busiest numbers (top callers / top callees) sit behind a collapsed
 "Top numbers" section — they are interesting, but not on every shift.
 
+Every probe is shown by its **name** next to its id — "probe-north (3)"
+— in the CDR list's sensor column, in the "Sensor ID(s)" filter chips,
+in the dashboard's sensor tick list and on the charts. The name comes from
+the `sensors` table; a probe with no name falls back to "sensor 3", and a
+call no probe recorded says "no sensor". A failure to read the `sensors`
+table leaves the ids on screen — the page still works.
+
 The calls-per-hour chart stacks **one band per sensor**: a probe that
 goes quiet leaves a hole in its band, and a probe that starts failing
 shows up as a band that grows. The legend carries each sensor's call

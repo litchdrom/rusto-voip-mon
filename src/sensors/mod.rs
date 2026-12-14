@@ -36,7 +36,7 @@
 
 use serde::Serialize;
 use sqlx::{MySqlPool, Row};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::db::SensorSchema;
 use crate::error::AppResult;
@@ -243,6 +243,45 @@ pub async fn list_all(pool: &MySqlPool, schema: &SensorSchema) -> AppResult<Vec<
         });
     }
     Ok(out)
+}
+
+/// The sensor names, keyed by sensor id.
+///
+/// Sensors without a name are left out — the caller falls back to
+/// the id. A failure to read the `sensors` table must not take a page
+/// down, so it degrades to an empty map.
+pub async fn name_map(pool: &MySqlPool, schema: &SensorSchema) -> HashMap<u16, String> {
+    match list_all(pool, schema).await {
+        Ok(list) => list
+            .into_iter()
+            .filter_map(|s| {
+                let name = s.name.unwrap_or_default();
+                // `cdr.id_sensor` is a SMALLINT UNSIGNED, so a sensor
+                // id above that range can never match a CDR row.
+                if name.is_empty() || s.id_sensor > u16::MAX as u32 {
+                    return None;
+                }
+                Some((s.id_sensor as u16, name))
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = ?e, "could not read the sensor names");
+            HashMap::new()
+        }
+    }
+}
+
+/// How a sensor is shown: the name with the id in brackets, so a bare
+/// number is never the only thing on screen.
+pub fn display(id: u16, names: &HashMap<u16, String>) -> String {
+    if id == 0 {
+        // A call no probe recorded.
+        return "no sensor".to_string();
+    }
+    match names.get(&id) {
+        Some(name) if !name.is_empty() => format!("{name} ({id})"),
+        _ => format!("sensor {id}"),
+    }
 }
 
 /// The columns the app selects from `sensors` — only the ones the
@@ -974,5 +1013,31 @@ mod tests {
         );
         // No editable columns at all — only the id.
         assert_eq!(selected_columns(&SensorSchema::EMPTY), vec!["id_sensor"]);
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    /// A sensor is shown by its name, with the id so two probes with
+    /// the same name stay apart.
+    #[test]
+    fn a_sensor_is_shown_by_its_name_and_its_id() {
+        let mut names = HashMap::new();
+        names.insert(3u16, "probe-north".to_string());
+        assert_eq!(display(3, &names), "probe-north (3)");
+    }
+
+    /// A sensor without a name falls back to the id.
+    #[test]
+    fn a_sensor_without_a_name_falls_back_to_the_id() {
+        assert_eq!(display(3, &HashMap::new()), "sensor 3");
+    }
+
+    /// A call no probe recorded is not a sensor.
+    #[test]
+    fn a_call_without_a_sensor_says_so() {
+        assert_eq!(display(0, &HashMap::new()), "no sensor");
     }
 }

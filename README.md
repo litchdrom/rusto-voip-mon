@@ -43,6 +43,9 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     export and the "all matching" batch download.
   - Multi-page selection ("tick CDRs on pages 1–3, then download all in
     one zip"), per-operator TZ override, CSV export, distinct-value dropdowns
+  - Every probe is shown by its **name** next to its id (the CDR list
+    column, the sensor filter chips, the dashboard) — a bare number is
+    never the only thing on screen
 - **Dashboard** (`GET /dashboard`) — charts over the same filtered CDR set
   as the list: calls per hour (stacked **one band per sensor**, so a probe
   that goes quiet leaves a hole in its band — the legend carries each
