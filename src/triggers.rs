@@ -175,7 +175,10 @@ pub fn load_rules(path: &Path) -> Vec<TriggerRule> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "no trigger rules file");
+            // A missing file is not an error here — the caller decides
+            // how loudly to say so. Logging on every read would put
+            // the same line in the journal once a minute, forever.
+            tracing::debug!(path = %path.display(), error = %e, "no trigger rules file");
             return Vec::new();
         }
     };
@@ -276,8 +279,20 @@ pub async fn run(state: AppState, path: PathBuf, interval_secs: u64) {
         "trigger evaluation started"
     );
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(secs));
+    // Warn once per "the file is missing" episode, not once a minute.
+    let mut warned_missing = false;
     loop {
         ticker.tick().await;
+        let exists = path.exists();
+        if !exists && !warned_missing {
+            tracing::warn!(
+                path = %path.display(),
+                "trigger rules file not found — no rules are active until it appears"
+            );
+            warned_missing = true;
+        } else if exists {
+            warned_missing = false;
+        }
         let rules = load_rules(&path);
         lock(&state.triggers).set_rules(rules.clone());
         if rules.is_empty() {
