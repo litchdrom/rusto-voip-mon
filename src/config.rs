@@ -64,6 +64,12 @@ pub struct Config {
     /// form actions, asset hrefs, `fetch()` targets and redirect
     /// `Location:` headers — and the router only answers under it.
     pub base_path: BasePath,
+    /// Path to the JSON file holding the trigger rules. `None` when
+    /// the operator hasn't configured any — the trigger engine then
+    /// stays off and the dashboard says so.
+    pub triggers_file: Option<PathBuf>,
+    /// How often the trigger rules are evaluated, in seconds.
+    pub trigger_interval_secs: u64,
 }
 
 impl Config {
@@ -114,6 +120,17 @@ impl Config {
                 .unwrap_or(30),
             ad: crate::auth::ldap::AdConfig::from_env()
                 .map_err(|e| anyhow::anyhow!("AD configuration error: {e}"))?,
+            // An empty TRIGGERS_FILE means "no triggers" — the same as
+            // not setting it at all.
+            triggers_file: std::env::var("TRIGGERS_FILE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            trigger_interval_secs: std::env::var("TRIGGER_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
         })
     }
 

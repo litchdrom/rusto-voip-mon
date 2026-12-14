@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}Dashboard · rusto-voip-mon{% endblock %}
+{% block content %}
+
+<div class="dash">
+  <div class="page-header">
+    <h1>Dashboard <span class="muted day-label">— {{ scope }}</span></h1>
+    <div class="actions">
+      <a class="button" href="{{ list_url }}">Open this filter in the list</a>
+    </div>
+  </div>
+
+  {% if let Some(err) = query_error %}
+  <p class="warn-box">
+    Some charts could not be loaded — {{ err }}. The rest of the page is unaffected.
+  </p>
+  {% endif %}
+
+  <section class="card chart-card chart-wide">
+    {{ calls_over_time_svg|safe }}
+    {{ calls_legend|safe }}
+  </section>
+
+  <div class="chart-grid">
+    <section class="card chart-card">
+      {{ callers_svg|safe }}
+    </section>
+    <section class="card chart-card">
+      {{ callees_svg|safe }}
+    </section>
+    <section class="card chart-card">
+      {{ codes_svg|safe }}
+    </section>
+    <section class="card chart-card">
+      {{ mos_svg|safe }}
+      {{ mos_legend|safe }}
+    </section>
+    <section class="card chart-card">
+      {{ loss_svg|safe }}
+      {{ loss_legend|safe }}
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Triggers</h2>
+    {% if !triggers_enabled %}
+    <p class="muted">
+      Triggers are off. Point <code>TRIGGERS_FILE</code> at a JSON file of
+      rules and restart the service to switch them on.
+    </p>
+    {% else %}
+    <p class="muted small">
+      The rules are read from <code>{{ triggers_path }}</code> on every
+      cycle — edit the file, no restart needed. A rule fires when its
+      filter matches at least the threshold number of calls inside the
+      window; it fires on the rising edge, so a condition that stays
+      true does not repeat every minute.
+    </p>
+    {% if trigger_rules.is_empty() %}
+    <p class="muted small">No rules loaded yet.</p>
+    {% else %}
+    <table class="triggers">
+      <thead>
+        <tr>
+          <th>rule</th>
+          <th>filter</th>
+          <th class="num">window</th>
+          <th class="num">threshold</th>
+          <th class="num">last count</th>
+          <th>state</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for rule in trigger_rules %}
+        <tr>
+          <td>{{ rule.name }}</td>
+          <td class="mono">{{ rule.query }}</td>
+          <td class="num">{{ rule.window_minutes }} min</td>
+          <td class="num">{{ rule.threshold }}</td>
+          <td class="num">{% if let Some(c) = rule.last_count %}{{ c }}{% else %}&mdash;{% endif %}</td>
+          <td>
+            {% if rule.over %}
+            <span class="pill danger">over threshold</span>
+            {% else %}
+            <span class="pill ok">ok</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {% if trigger_events.is_empty() %}
+    <p class="muted small">Nothing has fired yet.</p>
+    {% else %}
+    <h3>Recent firings</h3>
+    <table class="triggers">
+      <thead>
+        <tr>
+          <th>when (UTC)</th>
+          <th>rule</th>
+          <th class="num">count</th>
+          <th class="num">threshold</th>
+          <th class="num">window</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in trigger_events %}
+        <tr>
+          <td>{{ e.at }}</td>
+          <td>{{ e.rule }}</td>
+          <td class="num">{{ e.count }}</td>
+          <td class="num">{{ e.threshold }}</td>
+          <td class="num">{{ e.window_minutes }} min</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% endif %}
+  </section>
+</div>
+
+{% endblock %}

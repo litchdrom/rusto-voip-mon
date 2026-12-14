@@ -932,3 +932,144 @@ table.rtp-audio th {
   background: var(--bg);
   border-radius: 6px;
 }
+
+/* --- Topbar navigation ------------------------------------------------ */
+
+.topbar-nav {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+.topbar-nav a {
+  color: var(--fg-muted);
+  text-decoration: none;
+  font-size: 0.9rem;
+  padding: 4px 2px;
+}
+.topbar-nav a:hover {
+  color: var(--accent);
+}
+
+/* --- Dashboard -------------------------------------------------------- */
+
+.dash {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* The chart grid: two charts per row on a wide screen, one on a
+   narrow one. The wide chart (calls over time) spans the full row. */
+.chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
+  gap: 16px;
+}
+
+.chart-card {
+  padding: 14px 16px 12px;
+  overflow: hidden;
+}
+
+.chart-wide {
+  grid-column: 1 / -1;
+}
+
+svg.chart {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* The chart's own text. These are SVG classes, so the rules apply to
+   the shapes inside the <svg> element. */
+.chart-title {
+  fill: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+.chart-axis {
+  fill: var(--fg-muted);
+  font-size: 10px;
+}
+.chart-label {
+  fill: var(--fg-muted);
+  font-size: 11px;
+}
+.chart-value {
+  fill: var(--fg);
+  font-size: 10px;
+}
+.chart-gridline {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.lg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lg-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+/* --- Triggers --------------------------------------------------------- */
+
+table.triggers {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 4px;
+}
+table.triggers th,
+table.triggers td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-size: 0.85rem;
+}
+table.triggers th.num,
+table.triggers td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+table.triggers td.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--fg-muted);
+  word-break: break-all;
+}
+
+.pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  border: 1px solid var(--border);
+}
+.pill.ok {
+  color: var(--success);
+  border-color: var(--success);
+}
+.pill.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.warn-box {
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  margin: 0;
+}

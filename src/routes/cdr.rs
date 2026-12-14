@@ -133,6 +133,9 @@ pub struct CdrListTemplate {
     pub filters: FiltersView,
     pub distinct: DistinctView,
     pub export_url: String,
+    /// The dashboard with the same filter applied — so the charts
+    /// cover exactly the calls the list shows.
+    pub dashboard_url: String,
     /// Same filter as `export_url`, aimed at GET /pcap/batch — used by
     /// the <noscript> fallback link for "Download zip of all matching".
     /// When no filter is set, this is just `/pcap/batch` (which the
@@ -506,28 +509,10 @@ pub async fn cdr_list(
 ) -> AppResult<Response> {
     // We can't use `Query<ListQuery>` alone because serde_urlencoded
     // doesn't aggregate repeated query keys into Vec<String>. Parse
-    // manually with `RawQuery` instead.
-    let params = parse_query_params(raw_query.0.as_deref().unwrap_or(""));
-    let q = SingleParams {
-        from: params.first("from"),
-        to: params.first("to"),
-        caller: params.first("caller"),
-        called: params.first("called"),
-        mos_min: params.first("mos_min"),
-        mos_max: params.first("mos_max"),
-        loss_min: params.first("loss_min"),
-        jitter_min: params.first("jitter_min"),
-        delay_min: params.first("delay_min"),
-        duration_min: params.first("duration_min"),
-        duration_max: params.first("duration_max"),
-        // src_port / dst_port are read directly via
-        // params.all("src_port") in build_filters — they
-        // support repeated keys + CSV, neither of which fits
-        // the scalar shape of this struct.
-        page: params.first("page"),
-        page_size: params.first("page_size"),
-    };
-    let filters = build_filters(&q, &params);
+    // manually with `RawQuery` instead — via `filters_from_query`, the
+    // one place where a query string becomes a filter (the dashboard
+    // and the trigger rules go through it too).
+    let (filters, params) = filters_from_query(raw_query.0.as_deref().unwrap_or(""));
     // Per-request TZ override wins, then session-stored, then env default.
     // Stored as seconds so IST (+5:30 = 19800s) and other half/quarter-hour
     // zones work; `0` is the "reset" sentinel.
@@ -584,6 +569,9 @@ pub async fn cdr_list(
     let base = &state.config.base_path;
     let view = FiltersView::from(&filters, tz, state.reason_schema.supports_any());
     let export_url = format!("{}/cdr/export.csv{}", base.as_str(), view.export_query());
+    // The same filter, aimed at the dashboard — the charts then cover
+    // exactly the calls this list shows.
+    let dashboard_url = format!("{}/dashboard{}", base.as_str(), view.export_query());
     // Same filter, different endpoint — the <noscript> fallback "Download
     // zip of all matching" link. Built server-side so the template can
     // emit a plain <a href="/pcap/batch?filter=..."> without trying to
@@ -643,6 +631,7 @@ pub async fn cdr_list(
         filters: view,
         distinct,
         export_url,
+        dashboard_url,
         pcap_zip_all_url,
         next_url,
         prev_url,
@@ -4217,6 +4206,36 @@ impl QueryParams {
     }
 }
 
+/// Build the CDR filter from a raw query string.
+///
+/// The CDR list, the dashboard charts and the trigger rules all go
+/// through here, so a rule can use exactly the filter language the
+/// operator sees in the URL bar — and the dashboard is built from the
+/// same WHERE clause as the list.
+pub(crate) fn filters_from_query(raw: &str) -> (CdrFilters, QueryParams) {
+    let params = parse_query_params(raw);
+    let q = SingleParams {
+        from: params.first("from"),
+        to: params.first("to"),
+        caller: params.first("caller"),
+        called: params.first("called"),
+        mos_min: params.first("mos_min"),
+        mos_max: params.first("mos_max"),
+        loss_min: params.first("loss_min"),
+        jitter_min: params.first("jitter_min"),
+        delay_min: params.first("delay_min"),
+        duration_min: params.first("duration_min"),
+        duration_max: params.first("duration_max"),
+        // src_port / dst_port are read directly via
+        // params.all("src_port") in build_filters — they
+        // support repeated keys + CSV, neither of which fits
+        // the scalar shape of this struct.
+        page: params.first("page"),
+        page_size: params.first("page_size"),
+    };
+    (build_filters(&q, &params), params)
+}
+
 /// Parse a raw query string into a `QueryParams`. Decodes percent-encoding,
 /// splits on `&` and `=`, leaves invalid pairs as empty strings (the caller
 /// filters them).
@@ -5925,6 +5944,7 @@ mod list_render_tests {
             filters,
             distinct,
             export_url: String::new(),
+            dashboard_url: String::new(),
             pcap_zip_all_url: String::new(),
             next_url: String::new(),
             prev_url: String::new(),
@@ -6101,5 +6121,24 @@ mod quality_filter_tests {
         assert_eq!(params.first("loss_min").as_deref(), Some("2"));
         assert_eq!(params.first("jitter_min").as_deref(), Some("30"));
         assert_eq!(params.first("delay_min").as_deref(), Some("150"));
+    }
+}
+
+#[cfg(test)]
+mod query_filter_tests {
+    //! The filter helper is the one place where a query string becomes
+    //! a filter — the list, the dashboard and the trigger rules all
+    //! read the same language, so a rule can use exactly the filters
+    //! the operator sees in the URL bar.
+
+    use super::*;
+
+    #[test]
+    fn the_filter_helper_reads_the_same_language_as_the_list() {
+        let (filters, params) = filters_from_query("sip_code=4,5&loss_min=2&caller=145");
+        assert_eq!(filters.sip_code.as_deref(), Some("4,5"));
+        assert_eq!(filters.loss_min, Some(2.0));
+        assert_eq!(filters.caller.as_deref(), Some("145"));
+        assert_eq!(params.first("loss_min").as_deref(), Some("2"));
     }
 }

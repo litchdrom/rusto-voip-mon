@@ -191,6 +191,33 @@ curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" \
 
 ---
 
+## Dashboard
+
+### `GET /dashboard`
+
+Charts over the same CDR set as the list. The page accepts **the same
+query parameters as `GET /`** — the filter is parsed by the same code and
+turned into the same WHERE clause, so the charts always cover exactly the
+calls the list would show.
+
+| Chart | What it shows |
+|---|---|
+| Calls per hour | the call volume per hour, with the calls that ended on a SIP response of 4xx or worse split out |
+| Top callers / top callees | the busiest numbers, by call count, with the talk time beside them |
+| Final SIP response code | the distribution of `cdr.lastSIPresponseNum` |
+| MOS distribution | the call MOS in fixed buckets (`4.5+`, `4.0-4.4`, `3.5-3.9`, `3.0-3.4`, `<3.0`, `n/a`) |
+| Packet loss (worse leg) | the worse of the two legs, in buckets (`0%`, `<1%`, `1-5%`, `5-20%`, `20%+`) |
+
+The response is HTML: the charts are inline SVG, rendered on the server, so
+the page needs no JavaScript and no second request.
+
+```bash
+# The dashboard for the calls that lost more than 2% of their packets
+curl -fsS -b cookies.txt "$HOST/dashboard?loss_min=2" | head -c 2000
+```
+
+The same page lists the configured trigger rules and the firings so far.
+
 ## CDR list / detail
 
 ### `GET /`

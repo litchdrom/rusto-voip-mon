@@ -31,6 +31,10 @@ pub struct AppState {
     /// is neither shown nor written — instead of every query failing
     /// with "Unknown column 'disable' in 'field list'".
     pub sensor_schema: Arc<SensorSchema>,
+    /// The trigger engine's state — the rules as last loaded, the
+    /// count each rule saw at its last evaluation, and the firings so
+    /// far. Shared between the background evaluator and the dashboard.
+    pub triggers: Arc<std::sync::Mutex<crate::triggers::TriggerState>>,
 }
 
 impl AppState {

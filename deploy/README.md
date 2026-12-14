@@ -89,6 +89,54 @@ $ /opt/rusto-voip-mon/rusto-voip-mon --version
 rusto-voip-mon 0.1.0 (commit 662278b, built 2026-12-08T06:12:33Z)
 ```
 
+## Trigger rules (optional)
+
+The trigger engine is off unless `TRIGGERS_FILE` points at a JSON file of
+rules. Copy the example and edit it:
+
+```bash
+sudo cp /opt/rusto-voip-mon/triggers.example.json /opt/rusto-voip-mon/triggers.json
+sudo systemctl edit rusto-voip-mon     # add: Environment=TRIGGERS_FILE=/opt/rusto-voip-mon/triggers.json
+sudo systemctl restart rusto-voip-mon
+```
+
+A rule is written in the **same query-string language as the CDR list**:
+
+```json
+[
+  {"name": "Failed calls", "query": "sip_code=4,5",
+   "window_minutes": 15, "threshold": 20}
+]
+```
+
+The file is re-read on every cycle (`TRIGGER_INTERVAL_SECS`, default 60),
+so the rules can be edited without a restart. A firing is logged and listed
+on `/dashboard` — nothing is sent anywhere.
+
+## Trigger rules (optional)
+
+The trigger engine is off unless `TRIGGERS_FILE` points at a JSON file of
+rules. Copy the example and edit it:
+
+```bash
+sudo cp /opt/rusto-voip-mon/triggers.example.json /opt/rusto-voip-mon/triggers.json
+sudo systemctl edit rusto-voip-mon     # add: Environment=TRIGGERS_FILE=/opt/rusto-voip-mon/triggers.json
+sudo systemctl restart rusto-voip-mon
+```
+
+A rule is written in the **same query-string language as the CDR list**:
+
+```json
+[
+  {"name": "Failed calls", "query": "sip_code=4,5",
+   "window_minutes": 15, "threshold": 20}
+]
+```
+
+The file is re-read on every cycle (`TRIGGER_INTERVAL_SECS`, default 60),
+so the rules can be edited without a restart. A firing is logged and listed
+on `/dashboard` — nothing is sent anywhere.
+
 ## Notes
 
 * `Restart=on-failure` — a clean exit stops the unit; a crash brings it

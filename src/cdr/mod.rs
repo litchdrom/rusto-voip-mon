@@ -25,6 +25,30 @@ pub mod wav;
 
 pub use ip::IpAddr;
 
+/// Bind a filter's values onto a sqlx query.
+///
+/// Every query that runs against a filtered CDR set goes through this
+/// one: the list, the CSV export, the batch download, the dashboard
+/// aggregates and the trigger counter. A single place, so a new
+/// [`FilterBind`] variant can never be added to one path and forgotten
+/// in the others.
+#[macro_export]
+macro_rules! bind_filters {
+    ($q:expr, $binds:expr) => {{
+        let mut q = $q;
+        for b in $binds {
+            q = match b {
+                $crate::cdr::FilterBind::DateTime(d) => q.bind(d),
+                $crate::cdr::FilterBind::Str(s) => q.bind(s),
+                $crate::cdr::FilterBind::U32(v) => q.bind(*v),
+                $crate::cdr::FilterBind::U16(v) => q.bind(*v),
+                $crate::cdr::FilterBind::I32(v) => q.bind(*v),
+            };
+        }
+        q
+    }};
+}
+
 /// Per-leg RTP stats from the `cdr` table. A leg = "caller side"
 /// (`a_*` columns) or "callee side" (`b_*` columns).
 ///
@@ -2136,16 +2160,7 @@ pub async fn list(
         cdr_select_columns(reason_schema),
         cdr_from_clause(reason_schema),
     );
-    let mut q = sqlx::query_as::<_, CdrRow>(&sql);
-    for b in &binds {
-        q = match b {
-            FilterBind::DateTime(d) => q.bind(d),
-            FilterBind::Str(s) => q.bind(s),
-            FilterBind::U32(v) => q.bind(*v),
-            FilterBind::U16(v) => q.bind(*v),
-            FilterBind::I32(v) => q.bind(*v),
-        };
-    }
+    let mut q = crate::bind_filters!(sqlx::query_as::<_, CdrRow>(&sql), &binds);
     q = q.bind(limit).bind(f.offset());
     let mut rows = q.fetch_all(pool).await?;
     let has_more = rows.len() as u32 > f.page_size;
@@ -2194,16 +2209,7 @@ pub fn list_stream(
     let (tx, rx) = mpsc::channel(64);
     let pool = pool.clone();
     tokio::spawn(async move {
-        let mut q = sqlx::query_as::<_, CdrRow>(&sql);
-        for b in &binds {
-            q = match b {
-                FilterBind::DateTime(d) => q.bind(d),
-                FilterBind::Str(s) => q.bind(s),
-                FilterBind::U32(v) => q.bind(*v),
-                FilterBind::U16(v) => q.bind(*v),
-                FilterBind::I32(v) => q.bind(*v),
-            };
-        }
+        let mut q = crate::bind_filters!(sqlx::query_as::<_, CdrRow>(&sql), &binds);
         q = q.bind(limit as i64);
         let mut stream = Box::pin(q.fetch(&pool));
         while let Some(item) = stream.next().await {
@@ -2236,16 +2242,7 @@ pub async fn list_ids_matching(
          LIMIT ?",
         cdr_from_clause(reason_schema),
     );
-    let mut q = sqlx::query_scalar::<_, u64>(&sql);
-    for b in &binds {
-        q = match b {
-            FilterBind::DateTime(d) => q.bind(d),
-            FilterBind::Str(s) => q.bind(s),
-            FilterBind::U32(v) => q.bind(*v),
-            FilterBind::U16(v) => q.bind(*v),
-            FilterBind::I32(v) => q.bind(*v),
-        };
-    }
+    let mut q = crate::bind_filters!(sqlx::query_scalar::<_, u64>(&sql), &binds);
     q = q.bind(limit as i64);
     q.fetch_all(pool).await
 }
@@ -2315,27 +2312,7 @@ pub async fn ids_for_query_string(
     db_tz_secs: i32,
     reason_schema: &ReasonSchema,
 ) -> Result<Vec<u64>, crate::error::AppError> {
-    let params = crate::routes::cdr::parse_query_params(raw_query);
-    let q = crate::routes::cdr::SingleParams {
-        from: params.first("from"),
-        to: params.first("to"),
-        caller: params.first("caller"),
-        called: params.first("called"),
-        mos_min: params.first("mos_min"),
-        mos_max: params.first("mos_max"),
-        loss_min: params.first("loss_min"),
-        jitter_min: params.first("jitter_min"),
-        delay_min: params.first("delay_min"),
-        duration_min: params.first("duration_min"),
-        duration_max: params.first("duration_max"),
-        // src_port / dst_port are read directly via
-        // `params.all("src_port")` in `build_filters` — they
-        // support repeated keys + CSV, neither of which fits
-        // the scalar shape of this struct.
-        page: params.first("page"),
-        page_size: params.first("page_size"),
-    };
-    let filters = crate::routes::cdr::build_filters(&q, &params);
+    let (filters, _params) = crate::routes::cdr::filters_from_query(raw_query);
     let normalized = filters.normalized(tz);
     crate::error::with_query_timeout(
         0,

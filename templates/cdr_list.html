@@ -55,6 +55,7 @@
   <h1>Call Detail Records <span class="muted day-label">— {{ day_label }}</span></h1>
   <div class="actions">
     <a class="button" href="{{ export_url }}">Export CSV</a>
+    <a class="button" href="{{ dashboard_url }}" title="Charts over the same filter — calls per hour, the busiest numbers, the SIP codes and the RTP quality.">Dashboard</a>
     <button type="button" id="batch-csv-btn" class="button" disabled
             title="Select rows below, then click to download a single CSV file with the chosen CDRs.">
       Export CSV of selected ({{ selected_count }})

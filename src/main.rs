@@ -13,6 +13,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 mod auth;
 mod cdr;
+mod chart;
 mod config;
 mod db;
 mod error;
@@ -21,6 +22,8 @@ mod paths;
 mod routes;
 mod sensors;
 mod state;
+mod stats;
+mod triggers;
 mod users;
 
 use crate::auth::session::CookieSecret;
@@ -113,7 +116,19 @@ async fn main() -> anyhow::Result<()> {
         ip_shape: std::sync::Arc::new(ip_shape),
         reason_schema: std::sync::Arc::new(reason_schema),
         sensor_schema: std::sync::Arc::new(sensor_schema),
+        triggers: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
     };
+
+    // The trigger engine — only when a rules file is configured. It
+    // reads the file on every cycle, so the operator can edit the
+    // rules without restarting the service.
+    if let Some(path) = config.triggers_file.clone() {
+        let trigger_state = state.clone();
+        let interval = config.trigger_interval_secs;
+        tokio::spawn(async move {
+            crate::triggers::run(trigger_state, path, interval).await;
+        });
+    }
 
     let app = build_router(&config, state);
 
@@ -136,6 +151,7 @@ fn build_router(config: &Config, state: AppState) -> Router {
     // Routes that require an authenticated session.
     let protected = Router::new()
         .route("/", get(routes::cdr::cdr_list))
+        .route("/dashboard", get(routes::dashboard::dashboard))
         .route("/cdr/:id", get(routes::cdr::cdr_detail))
         .route("/cdr/:id/rtp-chart.json", get(routes::cdr::rtp_chart_json))
         .route("/cdr/:id/audio.wav", get(routes::cdr::cdr_audio_wav))
@@ -355,6 +371,7 @@ mod tests {
             ip_shape: std::sync::Arc::new(crate::db::IpColumnShape::LegacyInt),
             reason_schema: std::sync::Arc::new(crate::db::ReasonSchema::UNSUPPORTED),
             sensor_schema: std::sync::Arc::new(crate::db::SensorSchema::FULL),
+            triggers: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
         }
     }
 
@@ -370,6 +387,8 @@ mod tests {
             query_timeout_secs: 30,
             ad: None,
             base_path: crate::paths::BasePath::parse(base_path),
+            triggers_file: None,
+            trigger_interval_secs: 60,
         }
     }
 

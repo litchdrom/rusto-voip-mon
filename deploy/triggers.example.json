@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Failed calls",
+    "query": "sip_code=4,5",
+    "window_minutes": 15,
+    "threshold": 20
+  },
+  {
+    "name": "Lossy calls",
+    "query": "loss_min=5",
+    "window_minutes": 30,
+    "threshold": 5
+  },
+  {
+    "name": "One trunk is failing",
+    "query": "src_port=5061&sip_code=4,5,6",
+    "window_minutes": 10,
+    "threshold": 10
+  }
+]

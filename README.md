@@ -43,6 +43,22 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     export and the "all matching" batch download.
   - Multi-page selection ("tick CDRs on pages 1–3, then download all in
     one zip"), per-operator TZ override, CSV export, distinct-value dropdowns
+- **Dashboard** (`GET /dashboard`) — four charts over the same filtered CDR
+  set as the list: calls per hour (with the failed ones split out), the
+  busiest callers and callees, the distribution of the final SIP response
+  code, and the MOS + packet-loss distributions. The page takes the **same
+  query parameters as the list** and builds the **same WHERE clause**, so a
+  chart can never cover a different set of calls than the list beside it.
+  The charts are inline SVG rendered on the server — no JavaScript, no
+  second request
+- **Triggers** — rules of the shape "if this filter matches more than N
+  calls in the last W minutes, fire". A rule is written in the **same
+  query-string language as the CDR list** (`sip_code=4,5&loss_min=2`), so
+  the trigger reuses the whole filter engine instead of carrying a second
+  hand-written flavour of "which CDRs are in scope". The rules live in a
+  JSON file (`TRIGGERS_FILE`) that is re-read on every cycle — edit it, no
+  restart. A firing is logged and listed on the dashboard; nothing leaves
+  the box
 - **CDR detail** (`GET /cdr/:id`) — basic fields, `cdr_next` extension,
   call-leg table, **per-leg RTP statistics** (MOS LQO, codec + ptime,
   packet loss + %, avg/max jitter, one-way delay, RTCP cumulative
@@ -210,6 +226,8 @@ VoIPmonitor host. `docker-compose.yml` shows the wiring.
 | `APP_TZ_OFFSET_SECS` | no | `0` | Default operator-display TZ (seconds from UTC). Shifts the "today" window, label, and per-operator fallback. Whole-hour zones: `28800` for UTC+8, `-18000` for UTC-5. Half/quarter-hour zones also supported: `19800` for IST (UTC+5:30), `20700` for Nepal (UTC+5:45), `45900` for Chatham (UTC+12:45). Range `-43200..=50400`. Operators can override per-session from the topbar TZ selector. |
 | `APP_DB_TZ_OFFSET_SECS` | no | `0` | TZ offset, in **seconds**, of the **stored** `calldate` values in the VoIPmonitor DB. Default 0 because the standard VoIPmonitor convention is to store `DATETIME` in UTC. Set non-zero only when your MySQL session is configured for server-local time (e.g. `19800` for IST +5:30 storage, `28800` for UTC+8 wall-clock, `-18000` for US Eastern). Range `-43200..=50400`. Conversion is applied at the SQL→view boundary so all displayed times are in the operator's chosen TZ; the inverse shift is applied at the filter-bind layer so naive `from`/`to` filter bounds stay in operator-TZ semantics end-to-end. |
 | `APP_QUERY_TIMEOUT_SECS` | no | `30` | Per-query DB timeout; `0` disables. On hit the client gets a 504. |
+| `TRIGGERS_FILE` | no | *(empty)* | Path to a JSON file with the trigger rules. Empty → the trigger engine stays off. The file is re-read on every cycle, so the rules can be edited without a restart. See [`deploy/triggers.example.json`](deploy/triggers.example.json). |
+| `TRIGGER_INTERVAL_SECS` | no | `60` | How often the trigger rules are evaluated. Minimum 5 seconds. |
 | `BASE_PATH` | no | *(empty)* | URL path prefix the app is served under, e.g. `/app` behind a reverse proxy that maps `https://host/app/` onto it. Every generated URL carries it — links, form actions, asset `href`s, `fetch()` targets, and redirect `Location:` headers — and the router only answers under it. Empty means "served at the root". |
 | `RUST_LOG` | no | `info` | Standard tracing filter — `rusto_voip_mon=debug` for verbose |
 
@@ -505,6 +523,14 @@ docker-compose.yml  # example wiring against existing voipmonitor host
     decoded to PCM and served as WAV (`GET /cdr/:id/audio.wav`), with the
     dynamic payload types (96-127) bound to their codec through the SDP's
     `a=rtpmap:` line
+  - **Dashboard** (`GET /dashboard`) — calls per hour, top callers and
+    callees, the SIP response-code distribution and the MOS / packet-loss
+    distributions, all drawn as inline SVG from the same WHERE clause as
+    the list
+  - **Trigger rules** — "this filter matched more than N calls in the last
+    W minutes", written in the list's own query-string language, evaluated
+    on a timer and logged (no mail, no webhook — the app talks to MySQL
+    and the pcap spool, and nothing else)
   - **Quality thresholds on the CDR list** — minimum packet loss (%),
     average jitter (ms) and average one-way delay (ms), each matching
     *either* leg: the two directions are two different network paths, and
@@ -520,7 +546,9 @@ docker-compose.yml  # example wiring against existing voipmonitor host
 - **Next**
   - (nothing queued — pick the next item)
 - **Later**
-  - Alerts, scheduled reports
+  - Alerts by mail / webhook — the trigger engine already fires and logs;
+    only the delivery channel is missing
+  - Scheduled reports
 
 ## License
 
