@@ -152,17 +152,57 @@ mod tests {
         found
     }
 
+    /// Every template that emits a URL, with its source inlined at
+    /// compile time — the guards below read the template text, not
+    /// a rendered page.
+    const TEMPLATES: &[(&str, &str)] = &[
+        ("base.html", include_str!("../templates/base.html")),
+        ("cdr_list.html", include_str!("../templates/cdr_list.html")),
+        ("dashboard.html", include_str!("../templates/dashboard.html")),
+        ("login.html", include_str!("../templates/login.html")),
+        ("users_list.html", include_str!("../templates/users_list.html")),
+        ("users_form.html", include_str!("../templates/users_form.html")),
+        ("sensors_list.html", include_str!("../templates/sensors_list.html")),
+        ("sensors_form.html", include_str!("../templates/sensors_form.html")),
+    ];
+
+    /// Dynamic form actions whose value is built in Rust, where the
+    /// prefix is already applied. A template that interpolates a path
+    /// into a form action must either say `base_path` itself or name
+    /// one of these.
+    const SERVER_BUILT_ACTIONS: &[&str] = &["sensor_form_action"];
+
+    /// Find form actions that interpolate a path without the prefix.
+    ///
+    /// `action="{{ mode.action_path(id) }}"` renders a bare
+    /// `/admin/users/7/edit` — dead behind a path-prefixed proxy.
+    /// The value has to start with `{{ base_path }}`, or be built in
+    /// Rust from an already-prefixed path (see `SERVER_BUILT_ACTIONS`).
+    fn unprefixed_actions(src: &str) -> Vec<String> {
+        const OPEN: &str = "action=\"{{";
+        let mut found = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = src[from..].find(OPEN) {
+            let at = from + rel;
+            let expr_start = at + OPEN.len();
+            let expr_end = match src[expr_start..].find("}}") {
+                Some(i) => expr_start + i,
+                None => break,
+            };
+            let expr = src[expr_start..expr_end].trim();
+            let prefixed = expr.contains("base_path")
+                || SERVER_BUILT_ACTIONS.iter().any(|a| expr.contains(a));
+            if !prefixed {
+                found.push(format!("action=\"{{{{ {expr} }}}}\""));
+            }
+            from = expr_end + 2;
+        }
+        found
+    }
+
     #[test]
     fn templates_prefix_every_absolute_url() {
-        for (name, src) in [
-            ("base.html", include_str!("../templates/base.html")),
-            ("cdr_list.html", include_str!("../templates/cdr_list.html")),
-            ("login.html", include_str!("../templates/login.html")),
-            ("users_list.html", include_str!("../templates/users_list.html")),
-            ("users_form.html", include_str!("../templates/users_form.html")),
-            ("sensors_list.html", include_str!("../templates/sensors_list.html")),
-            ("sensors_form.html", include_str!("../templates/sensors_form.html")),
-        ] {
+        for (name, src) in TEMPLATES {
             let found = unprefixed_urls(src);
             assert!(
                 found.is_empty(),
@@ -172,6 +212,36 @@ mod tests {
                 found.join("\n  "),
             );
         }
+    }
+
+    #[test]
+    fn templates_prefix_every_dynamic_form_action() {
+        for (name, src) in TEMPLATES {
+            let found = unprefixed_actions(src);
+            assert!(
+                found.is_empty(),
+                "{name}: {} form action(s) are not prefixed with {{{{ base_path }}}}: {:?}",
+                found.len(),
+                found,
+            );
+        }
+    }
+
+    #[test]
+    fn the_action_guard_would_catch_a_missed_prefix() {
+        // The bug the guard exists for: a dynamic action path that
+        // forgot the prefix.
+        let bad = r#"<form method="post" action="{{ mode.action_path(id) }}">"#;
+        assert_eq!(unprefixed_actions(bad).len(), 1);
+        assert!(unprefixed_actions(bad)[0].contains("action_path"));
+
+        // Prefixed — fine.
+        let good = r#"<form method="post" action="{{ base_path }}{{ mode.action_path(id) }}">"#;
+        assert!(unprefixed_actions(good).is_empty());
+
+        // Built in Rust from an already-prefixed path — fine.
+        let server_built = r#"<form method="get" action="{{ sensor_form_action }}">"#;
+        assert!(unprefixed_actions(server_built).is_empty());
     }
 
     #[test]

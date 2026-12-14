@@ -653,8 +653,19 @@ mod tests {
         baseline: SensorBaseline,
         cols: SensorColumns,
     ) -> SensorFormTemplate {
+        form_at(mode, baseline, cols, "")
+    }
+
+    /// The same form, but rendered as if the app were mounted under a
+    /// path prefix.
+    fn form_at(
+        mode: FormMode,
+        baseline: SensorBaseline,
+        cols: SensorColumns,
+        base_path: &str,
+    ) -> SensorFormTemplate {
         SensorFormTemplate {
-            base_path: String::new(),
+            base_path: base_path.to_string(),
             user: None,
             mode,
             id_sensor: 7,
@@ -769,5 +780,35 @@ mod tests {
         };
         assert_eq!(cols.missing(), vec!["disable", "local_spool"]);
         assert!(SensorColumns::FULL.missing().is_empty());
+    }
+
+    /// The form must post back to the prefixed URL. On the operator's
+    /// proxy the app lives under a path prefix, and a bare
+    /// `/admin/sensors/7/edit` 404s there.
+    #[test]
+    fn the_edit_form_posts_to_the_prefixed_url() {
+        let html = form_at(FormMode::Edit, baseline(), SensorColumns::FULL, "/app")
+            .render()
+            .expect("template renders");
+        assert!(
+            html.contains(r#"action="/app/admin/sensors/7/edit""#),
+            "the edit form lost its base path:\n{html}"
+        );
+    }
+
+    #[test]
+    fn the_new_form_posts_to_the_prefixed_url() {
+        let html = form_at(
+            FormMode::New,
+            SensorBaseline::default(),
+            SensorColumns::FULL,
+            "/app",
+        )
+        .render()
+        .expect("template renders");
+        assert!(
+            html.contains(r#"action="/app/admin/sensors/new""#),
+            "the new form lost its base path:\n{html}"
+        );
     }
 }

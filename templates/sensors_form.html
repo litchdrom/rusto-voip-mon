@@ -24,7 +24,7 @@
 </p>
 {% endif %}
 
-<form method="post" action="{{ mode.action_path(id_sensor) }}" class="form-grid">
+<form method="post" action="{{ base_path }}{{ mode.action_path(id_sensor) }}" class="form-grid">
   {% if mode == FormMode::New %}
   {% else %}
     {# Baseline: the values this form was rendered with. They come back

@@ -523,3 +523,51 @@ fn _assert_form_mode_paths_compile() {
     let _ = FormMode::New.action_path(&0);
     let _ = FormMode::Edit.action_path(&7);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(mode: FormMode, base_path: &str) -> UserFormTemplate {
+        UserFormTemplate {
+            base_path: base_path.to_string(),
+            user: None,
+            mode,
+            id: 7,
+            username: "alice".into(),
+            is_admin: true,
+            can_cdr: true,
+            can_pcap: false,
+            blocked: false,
+            password_expired: false,
+            password_format_label: String::new(),
+            is_self: false,
+            error: None,
+        }
+    }
+
+    /// The form must post back to the prefixed URL. On the operator's
+    /// proxy the app lives under a path prefix, and a bare
+    /// `/admin/users/7/edit` 404s there.
+    #[test]
+    fn the_edit_form_posts_to_the_prefixed_url() {
+        let html = form(FormMode::Edit, "/app")
+            .render()
+            .expect("template renders");
+        assert!(
+            html.contains(r#"action="/app/admin/users/7/edit""#),
+            "the edit form lost its base path:\n{html}"
+        );
+    }
+
+    #[test]
+    fn the_new_form_posts_to_the_prefixed_url() {
+        let html = form(FormMode::New, "/app")
+            .render()
+            .expect("template renders");
+        assert!(
+            html.contains(r#"action="/app/admin/users/new""#),
+            "the new form lost its base path:\n{html}"
+        );
+    }
+}
