@@ -246,6 +246,66 @@ pub async fn calls_per_sensor(
     Ok(out)
 }
 
+/// One cell of the codes heatmap: one sensor, one time bucket, one
+/// final SIP response code.
+#[derive(Debug, Clone)]
+pub struct CodeCell {
+    /// The start of the bucket, in the operator's timezone.
+    pub at: NaiveDateTime,
+    /// The sensor the calls came through. 0 = no sensor.
+    pub id_sensor: u16,
+    /// The final SIP response code. 0 = none recorded.
+    pub code: u16,
+    /// How many calls ended on that code.
+    pub calls: i64,
+}
+
+/// The final SIP response code per sensor and time bucket.
+///
+/// The buckets are `bucket_minutes` long and aligned to the hour, so a
+/// 30-minute bucket starts at :00 and :30 and a 10-minute one at :00,
+/// :10, :20, :30, :40 and :50. The buckets are cut in the **stored**
+/// clock and re-labelled in the operator's timezone, like the hourly
+/// chart <<EM>> bucketing in the database's own naive time keeps the
+/// query free of session-TZ surprises.
+pub async fn codes_by_sensor(
+    pool: &MySqlPool,
+    f: &NormalizedFilters,
+    ip_shape: IpColumnShape,
+    op_tz_secs: i32,
+    db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
+    bucket_minutes: u32,
+) -> Result<Vec<CodeCell>, sqlx::Error> {
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
+    let sql = format!(
+        "SELECT DATE_FORMAT(DATE_SUB(cdr.calldate, INTERVAL (MINUTE(cdr.calldate) MOD {bucket_minutes}) MINUTE), '%Y-%m-%d %H:%i:00') AS bucket, \
+                cdr.id_sensor AS id_sensor, \
+                cdr.lastSIPresponseNum AS code, \
+                COUNT(*) AS calls \
+         FROM {} {where_sql} GROUP BY bucket, id_sensor, code ORDER BY bucket, id_sensor, code",
+        cdr_from_clause(reason_schema)
+    );
+    let q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    let rows = q.fetch_all(pool).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let bucket: String = row.try_get("bucket")?;
+        let id_sensor: Option<u16> = row.try_get("id_sensor")?;
+        let code: Option<u16> = row.try_get("code")?;
+        let calls: i64 = row.try_get("calls")?;
+        let stored = NaiveDateTime::parse_from_str(&bucket, "%Y-%m-%d %H:%M:00").unwrap_or_default();
+        out.push(CodeCell {
+            at: to_operator_time(stored, op_tz_secs, db_tz_secs),
+            id_sensor: id_sensor.unwrap_or(0),
+            code: code.unwrap_or(0),
+            calls,
+        });
+    }
+    Ok(out)
+}
+
 /// The MOS distribution, in fixed buckets.
 ///
 /// The buckets come out of SQL unordered, so they are re-sorted into

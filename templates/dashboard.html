@@ -108,6 +108,34 @@
     color: #0b0e14;
     font-weight: 600;
   }
+  .sensor-form h2 {
+    margin: 0 0 4px;
+  }
+  .sensor-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    margin: 10px 0 12px;
+  }
+  .sensor-choice {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+  .sensor-choice input {
+    cursor: pointer;
+  }
+  .sensor-name {
+    min-width: 110px;
+  }
+  .sensor-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
 </style>
 {% endblock %}
 {% block content %}
@@ -127,19 +155,58 @@
   {% endif %}
 
   <section class="card chart-card chart-wide">
-    {# The chart's two dimensions are plain links — the page needs no
+    {# The chart's controls are plain links — the page needs no
        JavaScript, and every link carries the current filter with it. #}
     <div class="dash-controls">
       <span class="muted">split by</span>
       <a href="{{ stack_sensor_url }}"{% if stack_is_sensor %} class="on"{% endif %}>sensor</a>
       <a href="{{ stack_result_url }}"{% if !stack_is_sensor %} class="on"{% endif %}>result</a>
-      <span class="muted">sensors</span>
-      <a href="{{ sensors_top5_url }}"{% if sensors_top5_on %} class="on"{% endif %}>top 5</a>
-      <a href="{{ sensors_top10_url }}"{% if sensors_top10_on %} class="on"{% endif %}>top 10</a>
-      <a href="{{ sensors_all_url }}"{% if sensors_all_on %} class="on"{% endif %}>all</a>
-      <span class="muted">(now: {{ sensors_label }})</span>
+      <span class="muted">window</span>
+      {% for link in time_urls %}
+      <a href="{{ link.url }}">{{ link.label }}</a>
+      {% endfor %}
     </div>
     {{ calls_over_time_svg|safe }}
+  </section>
+
+  {# The sensor tick list — a GET form, so it works without
+     JavaScript. #}
+  <form method="get" action="{{ sensor_form_action }}" class="card sensor-form">
+    <h2>Sensors</h2>
+    <p class="muted small">
+      Tick the sensors the charts should show. Unticking one mutes it: its
+      calls are left out of the charts, but it stays in the totals.
+      {% for field in sensor_form_fields %}
+      <input type="hidden" name="{{ field.name }}" value="{{ field.value }}">
+      {% endfor %}
+      <input type="hidden" name="sensors" value="">
+    </p>
+    <div class="sensor-list">
+      {% for c in sensor_choices %}
+      <label class="sensor-choice">
+        <input type="checkbox" name="sensors" value="{{ c.id }}"{% if c.checked %} checked{% endif %}>
+        <span class="sensor-name">{{ c.label }}</span>
+        <span class="muted">{{ c.calls }} calls</span>
+      </label>
+      {% endfor %}
+    </div>
+    <div class="sensor-actions">
+      <button type="submit" class="button">Apply</button>
+      <a class="button" href="{{ sensors_all_url }}">Show every sensor</a>
+      <span class="muted">{{ sensors_label }}</span>
+    </div>
+  </form>
+
+  <section class="card chart-card chart-wide">
+    {# The colour of a cell is the SIP code, the shade is the number of
+       calls. #}
+    <div class="dash-controls">
+      <span class="muted">bucket</span>
+      <a href="{{ codes_bucket_10_url }}"{% if codes_bucket_is_10 %} class="on"{% endif %}>10 min</a>
+      <a href="{{ codes_bucket_30_url }}"{% if codes_bucket_is_30 %} class="on"{% endif %}>30 min</a>
+      <span class="muted">the colour is the SIP code, the shade is the number of calls</span>
+    </div>
+    {{ codes_heatmap_svg|safe }}
   </section>
 
   <div class="chart-grid">

@@ -45,11 +45,16 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     one zip"), per-operator TZ override, CSV export, distinct-value dropdowns
 - **Dashboard** (`GET /dashboard`) — charts over the same filtered CDR set
   as the list: calls per hour (stacked **one band per sensor**, so a probe
-  that goes quiet leaves a hole in its band — switchable to the
-  failed/answered split, and the sensor selection is configurable:
-  `?stack=sensor|result`, `?stack_sensors=5|10|all|1,4,7`), calls per
-  sensor (the sniffing devices), the distribution of the final SIP
-  response code, and the MOS + packet-loss distributions. The busiest
+  that goes quiet leaves a hole in its band — the legend carries each
+  sensor's call count, and the sensors on show are picked from a **tick
+  list** on the page: untick one and it is muted), a **SIP-codes heatmap**
+  (sensors against 10- or 30-minute buckets — the colour is the code,
+  the shade the number of calls), calls per sensor (the sniffing devices),
+  the distribution of the final SIP response code, and the MOS +
+  packet-loss distributions. A **time window selector** (1h / 6h / 24h /
+  today) sits over the charts, and the hours can be split by sensor or by
+  result (`?stack=sensor|result`). Everything is plain links and a GET
+  form — no JavaScript. The busiest
   numbers (callers / callees) sit behind a collapsed section. The page
   takes the **same query parameters as the list** and builds the **same
   WHERE clause**, so a chart can never cover a different set of calls than

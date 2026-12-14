@@ -4212,6 +4212,40 @@ impl QueryParams {
     /// result" must not lose the time range, the source IP or the TZ
     /// override the operator has set.
     pub fn with(&self, key: &str, value: &str) -> String {
+        self.with_all(&[(key, value)])
+    }
+
+    /// Rebuild the query string with the given keys set to the given
+    /// values. A key that is not in the query is added; a key that is
+    /// in it is replaced.
+    pub fn with_all(&self, pairs: &[(&str, &str)]) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (k, values) in &self.inner {
+            if pairs.iter().any(|(key, _)| key == k) {
+                continue;
+            }
+            for v in values {
+                parts.push(format!("{}={}", url_encode(k), url_encode(v)));
+            }
+        }
+        for (k, v) in pairs {
+            parts.push(format!("{}={}", url_encode(k), url_encode(v)));
+        }
+        // The map is unordered, so sort the parts — otherwise the same
+        // link would come out in a different order on every render.
+        parts.sort();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
+
+    /// The query string without `key`.
+    ///
+    /// The dashboard's "show every sensor" link drops the tick list
+    /// this way — the list is absent, so every sensor is shown.
+    pub fn except(&self, key: &str) -> String {
         let mut parts: Vec<String> = Vec::new();
         for (k, values) in &self.inner {
             if k == key {
@@ -4221,15 +4255,31 @@ impl QueryParams {
                 parts.push(format!("{}={}", url_encode(k), url_encode(v)));
             }
         }
-        parts.push(format!("{}={}", url_encode(key), url_encode(value)));
-        // The map is unordered, so sort the parts — otherwise the same
-        // link would come out in a different order on every render.
         parts.sort();
         if parts.is_empty() {
             String::new()
         } else {
             format!("?{}", parts.join("&"))
         }
+    }
+
+    /// Every parameter except `key`, as (name, value) pairs.
+    ///
+    /// The dashboard's sensor form is a GET form: the fields it posts
+    /// replace the query string, so the other filters have to ride
+    /// along as hidden inputs.
+    pub fn pairs_except(&self, key: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (k, values) in &self.inner {
+            if k == key {
+                continue;
+            }
+            for v in values {
+                out.push((k.clone(), v.clone()));
+            }
+        }
+        out.sort();
+        out
     }
 }
 

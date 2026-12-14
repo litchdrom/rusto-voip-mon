@@ -24,7 +24,7 @@ pub const MUTED: &str = "var(--fg-muted, #8a93a6)";
 /// stay apart on the dark background. The first four are the theme's
 /// own colours; the rest are picked to sit next to them without
 /// collapsing into one another.
-pub const SERIES: [&str; 10] = [
+pub const SERIES: [&str; 12] = [
     "var(--accent, #4a9eff)",
     "var(--success, #4ade80)",
     "var(--warn, #fbbf24)",
@@ -35,6 +35,8 @@ pub const SERIES: [&str; 10] = [
     "#a3e635",
     "#f472b6",
     "#94a3b8",
+    "#2dd4bf",
+    "#818cf8",
 ];
 
 /// The colour of the n-th series.
@@ -51,6 +53,7 @@ fn svg_style() -> &'static str {
      .ch-value{fill:var(--fg,#e6e9ef);font-size:11px}\
      .ch-legend-text{fill:var(--fg,#e6e9ef);opacity:.8;font-size:11px}\
      .ch-grid{stroke:var(--border,#2a3142);stroke-width:1}\
+     .ch-cell{fill:var(--fg,#e6e9ef);font-size:10px;font-weight:600}\
      .ch-plot{fill:var(--bg-elev-2,#232938)}\
      .ch-track{fill:var(--bg-elev-2,#232938)}\
      </style>"
@@ -187,6 +190,27 @@ pub fn fmt_num(v: f64) -> String {
         format!("{}", v.round() as i64)
     } else {
         format!("{:.1}", v)
+    }
+}
+
+/// A number with thousands separators ("1,204").
+///
+/// The legend of the calls chart carries the call count of every
+/// sensor, and a count without separators is hard to read at a glance.
+pub fn fmt_count(v: i64) -> String {
+    let neg = v < 0;
+    let digits = v.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if neg {
+        format!("-{out}")
+    } else {
+        out
     }
 }
 
@@ -407,6 +431,127 @@ pub fn column_chart(
             TOP + plot_h + 18,
             esc(&col.label)
         ));
+    }
+
+    if legend_h > 0 {
+        svg.push_str(&svg_legend(legend, width, (height - 8) as f64));
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+/// One cell of a heatmap.
+#[derive(Debug, Clone)]
+pub struct HeatCell {
+    /// The cell's fill colour — what happened.
+    pub color: &'static str,
+    /// How strongly the cell is filled, 0..1 — how much.
+    pub intensity: f64,
+    /// The text drawn in the cell.
+    pub value: String,
+    /// The hover tooltip.
+    pub title: String,
+}
+
+/// A heatmap: rows of sensors, columns of time buckets.
+///
+/// The colour says *what* happened, the intensity says *how much*, and
+/// the tooltip carries the breakdown. A grid rather than a stack of
+/// bars, so a week of 10-minute buckets still fits on the page.
+pub fn heatmap(
+    title: &str,
+    rows: &[String],
+    cols: &[String],
+    cells: &[Vec<Option<HeatCell>>],
+    legend: &[(&str, &str)],
+    width: u32,
+    row_h: u32,
+) -> String {
+    const LEFT: u32 = 150;
+    const RIGHT: u32 = 14;
+    const TOP: u32 = 46;
+    const BOTTOM: u32 = 10;
+
+    let legend_h = legend_rows(legend, width) * LEGEND_ROW_H as u32
+        + if legend.is_empty() { 0 } else { 8 };
+    let n_cols = cols.len().max(1);
+    let grid_w = width.saturating_sub(LEFT + RIGHT).max(1);
+    let cell_w = grid_w as f64 / n_cols as f64;
+    let grid_h = rows.len() as u32 * row_h;
+    let height = TOP + grid_h + BOTTOM + legend_h;
+
+    let mut svg = String::with_capacity(2048 + cells.len() * 96);
+    svg.push_str(&format!(
+        "<svg class=\"chart\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\" \
+         preserveAspectRatio=\"xMidYMid meet\" xmlns=\"http://www.w3.org/2000/svg\">",
+        esc(title)
+    ));
+    svg.push_str(svg_style());
+    svg.push_str(&format!(
+        "<text class=\"ch-title\" x=\"4\" y=\"20\">{}</text>",
+        esc(title)
+    ));
+
+    // The column labels — the start of each bucket. They are thinned
+    // out when the buckets are too narrow to carry them.
+    let label_step = ((22.0 / cell_w).ceil() as usize).max(1);
+    for (j, col) in cols.iter().enumerate() {
+        if j % label_step != 0 {
+            continue;
+        }
+        let cx = LEFT as f64 + cell_w * (j as f64 + 0.5);
+        svg.push_str(&format!(
+            "<text class=\"ch-axis\" x=\"{cx:.1}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+            TOP - 10,
+            esc(col)
+        ));
+    }
+
+    // The rows.
+    for (i, row) in rows.iter().enumerate() {
+        let y = TOP + i as u32 * row_h;
+        let bar_h = row_h.saturating_sub(1).max(1);
+        svg.push_str(&format!(
+            "<text class=\"ch-label\" x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
+            LEFT - 8,
+            y as f64 + bar_h as f64 / 2.0 + 4.0,
+            esc(&truncate(row, 22))
+        ));
+        let row_cells = cells.get(i);
+        for j in 0..n_cols {
+            let x = LEFT as f64 + cell_w * j as f64;
+            match row_cells.and_then(|r| r.get(j)).and_then(|c| c.as_ref()) {
+                Some(c) => {
+                    svg.push_str(&format!("<g><title>{}</title>", esc(&c.title)));
+                    svg.push_str(&format!(
+                        "<rect x=\"{x:.1}\" y=\"{y}\" width=\"{:.1}\" height=\"{bar_h}\" rx=\"1\" fill=\"{}\" fill-opacity=\"{:.2}\"/>",
+                        cell_w - 1.0,
+                        c.color,
+                        c.intensity.clamp(0.08, 1.0)
+                    ));
+                    // The count in the cell, with a dark halo so it reads
+                    // on a pale cell as well as on a saturated one.
+                    if cell_w >= 20.0 && !c.value.is_empty() {
+                        svg.push_str(&format!(
+                            "<text class=\"ch-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" \
+                             stroke=\"#0b0e14\" stroke-width=\"2.4\" paint-order=\"stroke\">{}</text>",
+                            x + (cell_w - 1.0) / 2.0,
+                            y as f64 + bar_h as f64 / 2.0 + 4.0,
+                            esc(&c.value)
+                        ));
+                    }
+                    svg.push_str("</g>");
+                }
+                None => {
+                    // An empty bucket still gets a cell, so the grid reads
+                    // as a grid.
+                    svg.push_str(&format!(
+                        "<rect class=\"ch-track\" x=\"{x:.1}\" y=\"{y}\" width=\"{:.1}\" height=\"{bar_h}\" rx=\"1\"/>",
+                        cell_w - 1.0
+                    ));
+                }
+            }
+        }
     }
 
     if legend_h > 0 {

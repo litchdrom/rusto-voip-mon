@@ -211,18 +211,32 @@ calls the list would show.
 The busiest numbers (top callers / top callees) sit behind a collapsed
 "Top numbers" section — they are interesting, but not on every shift.
 
-The calls-per-hour chart stacks **one band per sensor** by default: a
-probe that goes quiet leaves a hole in its band, and a probe that starts
-failing shows up as a band that grows. Two query parameters control it:
+The calls-per-hour chart stacks **one band per sensor**: a probe that
+goes quiet leaves a hole in its band, and a probe that starts failing
+shows up as a band that grows. The legend carries each sensor's call
+count. The sensors on show are picked on the page — a GET form with
+a checkbox per sensor, so the tick list works without JavaScript — and
+the other filters ride along as hidden inputs. Unticking a sensor mutes
+it: its calls are left out of the charts.
+
+A second chart is the **SIP-codes heatmap**: one row per sensor, one
+column per time bucket, the colour of a cell is the class of the SIP
+code most of that bucket's calls ended on (2xx green, 3xx amber, 4xx red,
+5xx/6xx orange), the shade is the number of calls, and the tooltip has
+the full breakdown.
 
 | Query param | Values | Notes |
 |---|---|---|
 | `stack` | `sensor` (default) &#124; `result` | `sensor` = one band per sensor; `result` = the calls that ended on a SIP response of 4xx or worse against the answered ones |
-| `stack_sensors` | `5` (default) &#124; `10` &#124; `all` &#124; `1,4,7` | which sensors get their own band. A count takes the busiest sensors over the window (capped at 12); `all` gives every sensor that saw a call; a comma-separated list gives exactly those sensor ids. The sensors that did not get a band of their own are folded into an "other sensors" band, so the column height stays the true call volume |
+| `sensors` | sensor ids | the tick list: `sensors=1&sensors=4` or `sensors=1,4`. The parameter is absent while nothing has been picked (every sensor is shown) and an empty list mutes every sensor |
+| `codes_bucket` | `30` (default) &#124; `10` | the bucket the codes heatmap cuts the window into, in minutes |
+
+The charts also carry a **time window selector** (1h / 6h / 24h / today),
+which sets `from` and `to` and keeps the other filters.
 
 ```bash
-# The calls per hour, split by sensor, with every sensor in its own band
-curl -fsS -b cookies.txt "$HOST/dashboard?stack=sensor&stack_sensors=all" | head -c 2000
+# The calls per hour with two sensors on show, in 10-minute code buckets
+curl -fsS -b cookies.txt "$HOST/dashboard?sensors=1,4&codes_bucket=10" | head -c 2000
 ```
 
 The response is HTML: the charts are inline SVG, rendered on the server, so
