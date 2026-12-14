@@ -617,7 +617,14 @@ fn build_calls_chart(
                 .find(|(s, _)| s == id)
                 .map(|(_, c)| *c)
                 .unwrap_or(0);
-            format!("{} ({})", sensor_label(*id, names), chart::fmt_count(calls))
+            // The id is in brackets everywhere else ("probe-north
+            // (3)"), so the count gets a dash instead \u{2014} otherwise
+            // the two numbers look alike.
+            format!(
+                "{} \u{2014} {}",
+                sensor_label(*id, names),
+                chart::fmt_count(calls)
+            )
         })
         .collect();
     let legend: Vec<(&str, &str)> = match mode {
@@ -1203,15 +1210,18 @@ mod dashboard_render_tests {
         names.insert(2u16, "probe-south".to_string());
         // Only the first sensor is ticked.
         let svg = build_calls_chart(&points, StackMode::Sensor, &[1], &totals, &names);
-        assert!(svg.contains("probe-north (17)"), "the legend carries the count: {svg}");
+        assert!(
+            svg.contains("probe-north \u{2014} 17"),
+            "the legend carries the count: {svg}"
+        );
         assert!(
             !svg.contains("probe-south"),
             "a muted sensor is not drawn: {svg}"
         );
         // Both sensors, ticked: both are drawn.
         let svg = build_calls_chart(&points, StackMode::Sensor, &[1, 2], &totals, &names);
-        assert!(svg.contains("probe-north (17)"), "got: {svg}");
-        assert!(svg.contains("probe-south (5)"), "got: {svg}");
+        assert!(svg.contains("probe-north \u{2014} 17"), "got: {svg}");
+        assert!(svg.contains("probe-south \u{2014} 5"), "got: {svg}");
     }
 
     /// The failed/answered split is still one click away.
