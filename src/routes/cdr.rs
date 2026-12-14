@@ -4204,6 +4204,33 @@ impl QueryParams {
     pub fn all(&self, key: &str) -> Option<&[String]> {
         self.inner.get(key).map(Vec::as_slice)
     }
+
+    /// Rebuild the query string with `key` set to `value`.
+    ///
+    /// The dashboard uses this for its "same filter, different view"
+    /// links: switching the chart from "split by sensor" to "split by
+    /// result" must not lose the time range, the source IP or the TZ
+    /// override the operator has set.
+    pub fn with(&self, key: &str, value: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (k, values) in &self.inner {
+            if k == key {
+                continue;
+            }
+            for v in values {
+                parts.push(format!("{}={}", url_encode(k), url_encode(v)));
+            }
+        }
+        parts.push(format!("{}={}", url_encode(key), url_encode(value)));
+        // The map is unordered, so sort the parts — otherwise the same
+        // link would come out in a different order on every render.
+        parts.sort();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
 }
 
 /// Build the CDR filter from a raw query string.

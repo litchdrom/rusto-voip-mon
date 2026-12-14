@@ -211,6 +211,20 @@ calls the list would show.
 The busiest numbers (top callers / top callees) sit behind a collapsed
 "Top numbers" section — they are interesting, but not on every shift.
 
+The calls-per-hour chart stacks **one band per sensor** by default: a
+probe that goes quiet leaves a hole in its band, and a probe that starts
+failing shows up as a band that grows. Two query parameters control it:
+
+| Query param | Values | Notes |
+|---|---|---|
+| `stack` | `sensor` (default) &#124; `result` | `sensor` = one band per sensor; `result` = the calls that ended on a SIP response of 4xx or worse against the answered ones |
+| `stack_sensors` | `5` (default) &#124; `10` &#124; `all` &#124; `1,4,7` | which sensors get their own band. A count takes the busiest sensors over the window (capped at 12); `all` gives every sensor that saw a call; a comma-separated list gives exactly those sensor ids. The sensors that did not get a band of their own are folded into an "other sensors" band, so the column height stays the true call volume |
+
+```bash
+# The calls per hour, split by sensor, with every sensor in its own band
+curl -fsS -b cookies.txt "$HOST/dashboard?stack=sensor&stack_sensors=all" | head -c 2000
+```
+
 The response is HTML: the charts are inline SVG, rendered on the server, so
 the page needs no JavaScript and no second request. Each SVG carries its
 own stylesheet and every colour has a literal fallback, so the charts

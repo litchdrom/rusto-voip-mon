@@ -44,7 +44,10 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
   - Multi-page selection ("tick CDRs on pages 1–3, then download all in
     one zip"), per-operator TZ override, CSV export, distinct-value dropdowns
 - **Dashboard** (`GET /dashboard`) — charts over the same filtered CDR set
-  as the list: calls per hour (with the failed ones split out), calls per
+  as the list: calls per hour (stacked **one band per sensor**, so a probe
+  that goes quiet leaves a hole in its band — switchable to the
+  failed/answered split, and the sensor selection is configurable:
+  `?stack=sensor|result`, `?stack_sensors=5|10|all|1,4,7`), calls per
   sensor (the sniffing devices), the distribution of the final SIP
   response code, and the MOS + packet-loss distributions. The busiest
   numbers (callers / callees) sit behind a collapsed section. The page

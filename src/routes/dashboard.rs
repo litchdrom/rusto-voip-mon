@@ -6,10 +6,13 @@
 //! next to it. The charts themselves are inline SVG rendered on the
 //! server — no JavaScript, no second request.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::extract::{RawQuery, State};
 use axum::response::IntoResponse;
 use axum::response::Response;
+use chrono::NaiveDateTime;
 
 use crate::auth::session::SessionUser;
 use crate::chart::{self, Bar, Column};
@@ -28,6 +31,86 @@ const TOP_CODES: usize = 10;
 /// How many sensors the per-sensor chart shows.
 const TOP_SENSORS: usize = 10;
 
+/// How many sensors get their own band in the calls-per-hour chart when
+/// the operator has not said otherwise.
+const DEFAULT_STACK_SENSORS: u32 = 5;
+
+/// The most bands the calls-per-hour chart will draw — past this the
+/// colours stop being distinguishable.
+const MAX_STACK_SENSORS: u32 = 12;
+
+/// How the calls-per-hour chart is stacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackMode {
+    /// One band per sensor — a probe going quiet shows up as a
+    /// missing band.
+    Sensor,
+    /// The calls that ended on a 4xx-or-worse SIP code against the
+    /// answered ones.
+    Result,
+}
+
+/// Which sensors get their own band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SensorSelection {
+    /// The N busiest sensors over the window; the rest are folded into
+    /// an "other" band.
+    Top(u32),
+    /// Every sensor that saw a call.
+    All,
+    /// Exactly these sensor ids.
+    Explicit(Vec<u16>),
+}
+
+impl SensorSelection {
+    /// What the operator is looking at, for the label.
+    fn label(&self) -> String {
+        match self {
+            SensorSelection::Top(n) => format!("top {n}"),
+            SensorSelection::All => "all".to_string(),
+            SensorSelection::Explicit(ids) => ids
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+}
+
+/// Read the stacking mode from the query string.
+fn parse_stack_mode(raw: Option<&str>) -> StackMode {
+    match raw {
+        Some("result") => StackMode::Result,
+        _ => StackMode::Sensor,
+    }
+}
+
+/// Read which sensors get their own band from the query string.
+///
+/// `stack_sensors=5` — the five busiest; `stack_sensors=all` — every
+/// sensor; `stack_sensors=1,4,7` — exactly those.
+fn parse_sensor_selection(raw: Option<&str>) -> SensorSelection {
+    let raw = raw.unwrap_or_default().trim().to_string();
+    if raw.is_empty() {
+        return SensorSelection::Top(DEFAULT_STACK_SENSORS);
+    }
+    if raw.eq_ignore_ascii_case("all") {
+        return SensorSelection::All;
+    }
+    if let Ok(n) = raw.parse::<u32>() {
+        return SensorSelection::Top(n.clamp(1, MAX_STACK_SENSORS));
+    }
+    let ids: Vec<u16> = raw
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u16>().ok())
+        .collect();
+    if ids.is_empty() {
+        SensorSelection::Top(DEFAULT_STACK_SENSORS)
+    } else {
+        SensorSelection::Explicit(ids)
+    }
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 pub struct DashboardTemplate {
@@ -38,6 +121,22 @@ pub struct DashboardTemplate {
     /// The CDR list with the same filter applied.
     pub list_url: String,
     pub calls_over_time_svg: String,
+    /// The controls under the calls-per-hour chart: how the hours are
+    /// stacked, and which sensors get their own band. Plain links —
+    /// the page needs no JavaScript.
+    pub stack_sensor_url: String,
+    pub stack_result_url: String,
+    pub sensors_top5_url: String,
+    pub sensors_top10_url: String,
+    pub sensors_all_url: String,
+    /// True when the chart is stacked by sensor (the default).
+    pub stack_is_sensor: bool,
+    /// What the sensor selection currently is ("top 5", "all", "1,4,7").
+    pub sensors_label: String,
+    /// Which of the sensor-selection links is the active one.
+    pub sensors_top5_on: bool,
+    pub sensors_top10_on: bool,
+    pub sensors_all_on: bool,
     pub callers_svg: String,
     pub callees_svg: String,
     pub codes_svg: String,
@@ -85,7 +184,7 @@ pub async fn dashboard(
     let (time_r, callers_r, callees_r, codes_r, sensors_r, mos_r, loss_r) = tokio::join!(
         crate::error::with_query_timeout(
             timeout,
-            stats::calls_over_time(
+            stats::calls_over_time_by_sensor(
                 &state.pool,
                 &normalized,
                 ip_shape,
@@ -163,35 +262,11 @@ pub async fn dashboard(
     let mos = or_empty(mos_r, "MOS distribution", &mut query_error);
     let loss = or_empty(loss_r, "loss distribution", &mut query_error);
 
-    // --- calls over time: total calls, with the failed ones split out.
-    let mut columns: Vec<Column> = Vec::with_capacity(time.len());
-    for point in &time {
-        let failed = point.failed.max(0) as f64;
-        let total = point.total.max(0) as f64;
-        let ok = (total - failed).max(0.0);
-        columns.push(
-            Column::stacked(
-                point.label.clone(),
-                (failed, chart::DANGER),
-                (ok, chart::ACCENT),
-            )
-            .with_title(format!(
-                "{} \u{2014} {} calls, {} failed",
-                point.title, point.total, point.failed
-            )),
-        );
-    }
-    let calls_over_time_svg = chart::column_chart(
-        "Calls per hour",
-        &columns,
-        "calls",
-        &[
-            (chart::DANGER, "failed (final SIP code 4xx+)"),
-            (chart::ACCENT, "answered"),
-        ],
-        980,
-        260,
-    );
+    // --- calls per hour, stacked by sensor (or by outcome).
+    let sensor_names = sensor_name_map(&state).await;
+    let stack_mode = parse_stack_mode(params.first("stack").as_deref());
+    let sensor_selection = parse_sensor_selection(params.first("stack_sensors").as_deref());
+    let calls_over_time_svg = build_calls_chart(&time, stack_mode, &sensor_selection, &sensor_names);
 
     // --- top callers / callees.
     let callers_svg = chart::bar_chart("Top callers", &rankers(&callers), &[], 480, 24);
@@ -209,20 +284,14 @@ pub async fn dashboard(
     // --- calls per sensor. The names live in the `sensors` table; a
     // sensor without a name (or an install whose sensors table has no
     // name column) falls back to its id.
-    let sensor_names = sensor_name_map(&state).await;
     let sensor_bars: Vec<Bar> = sensors
         .iter()
         .map(|s| {
-            let name = sensor_names
-                .get(&(s.id_sensor as u32))
-                .cloned()
-                .unwrap_or_default();
-            let label = if name.is_empty() {
-                format!("sensor {}", s.id_sensor)
-            } else {
-                name
-            };
-            Bar::new(label, s.calls as f64, chart::ACCENT)
+            Bar::new(
+                sensor_label(s.id_sensor, &sensor_names),
+                s.calls as f64,
+                chart::ACCENT,
+            )
         })
         .collect();
     let sensors_svg = chart::bar_chart("Calls per sensor", &sensor_bars, &[], 480, 24);
@@ -279,6 +348,11 @@ pub async fn dashboard(
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
+    // The "same filter, different view" links: they carry the time
+    // range, the IPs and the TZ override with them.
+    let base = state.config.base_path.as_str();
+    let view_url = |key: &str, value: &str| format!("{base}/dashboard{}", params.with(key, value));
+
     let tmpl = DashboardTemplate {
         base_path: state.config.base_path.as_str().to_string(),
         user: Some(user),
@@ -289,6 +363,16 @@ pub async fn dashboard(
             raw.trim_start_matches('?')
         ),
         calls_over_time_svg,
+        stack_sensor_url: view_url("stack", "sensor"),
+        stack_result_url: view_url("stack", "result"),
+        sensors_top5_url: view_url("stack_sensors", "5"),
+        sensors_top10_url: view_url("stack_sensors", "10"),
+        sensors_all_url: view_url("stack_sensors", "all"),
+        stack_is_sensor: stack_mode == StackMode::Sensor,
+        sensors_label: sensor_selection.label(),
+        sensors_top5_on: matches!(&sensor_selection, SensorSelection::Top(5)),
+        sensors_top10_on: matches!(&sensor_selection, SensorSelection::Top(10)),
+        sensors_all_on: matches!(&sensor_selection, SensorSelection::All),
         callers_svg,
         callees_svg,
         codes_svg,
@@ -338,20 +422,179 @@ fn or_empty<T>(
     }
 }
 
+/// The name of a sensor, falling back to its id.
+fn sensor_label(id: u16, names: &HashMap<u16, String>) -> String {
+    if id == 0 {
+        // The CDRs of a call that no probe recorded.
+        return "no sensor".to_string();
+    }
+    match names.get(&id) {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => format!("sensor {id}"),
+    }
+}
+
+/// Build the calls-per-hour chart: one column per hour, stacked either
+/// by sensor or by outcome.
+///
+/// Stacking by sensor is the point of the chart: a probe that goes
+/// quiet leaves a hole in its band, and a probe that starts failing
+/// shows up as a band that grows. The sensors that do not get their own
+/// band are folded into an "other" one, so the column height stays the
+/// true call volume.
+fn build_calls_chart(
+    points: &[stats::SensorPoint],
+    mode: StackMode,
+    selection: &SensorSelection,
+    names: &HashMap<u16, String>,
+) -> String {
+    if points.is_empty() {
+        return chart::column_chart("Calls per hour", &[], "calls", &[], 980, 240);
+    }
+
+    // The hours, in order.
+    let mut hours: Vec<NaiveDateTime> = Vec::new();
+    for p in points {
+        if !hours.contains(&p.at) {
+            hours.push(p.at);
+        }
+    }
+    // (hour, sensor) -> (calls, failed)
+    let mut cells: HashMap<(NaiveDateTime, u16), (i64, i64)> = HashMap::new();
+    for p in points {
+        let e = cells.entry((p.at, p.id_sensor)).or_insert((0, 0));
+        e.0 += p.calls;
+        e.1 += p.failed;
+    }
+    // Per hour: the total and the failed count.
+    let mut hour_totals: HashMap<NaiveDateTime, (i64, i64)> = HashMap::new();
+    for ((h, _), (c, f)) in &cells {
+        let e = hour_totals.entry(*h).or_insert((0, 0));
+        e.0 += c;
+        e.1 += f;
+    }
+    // The sensors that get their own band — the busiest first.
+    let mut totals: Vec<(u16, i64)> = Vec::new();
+    for p in points {
+        match totals.iter_mut().find(|(id, _)| *id == p.id_sensor) {
+            Some((_, t)) => *t += p.calls,
+            None => totals.push((p.id_sensor, p.calls)),
+        }
+    }
+    totals.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let selected: Vec<u16> = match selection {
+        SensorSelection::Top(n) => totals.iter().take(*n as usize).map(|(id, _)| *id).collect(),
+        SensorSelection::All => totals.iter().map(|(id, _)| *id).collect(),
+        SensorSelection::Explicit(ids) => ids.clone(),
+    };
+    let has_other = points.iter().any(|p| !selected.contains(&p.id_sensor));
+
+    // The legend — the sensor names, or the two outcomes.
+    let sensor_labels: Vec<String> = selected.iter().map(|id| sensor_label(*id, names)).collect();
+    let legend: Vec<(&str, &str)> = match mode {
+        StackMode::Sensor => {
+            let mut legend: Vec<(&str, &str)> = sensor_labels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (chart::series_color(i), l.as_str()))
+                .collect();
+            if has_other {
+                legend.push((chart::MUTED, "other sensors"));
+            }
+            legend
+        }
+        StackMode::Result => vec![
+            (chart::DANGER, "failed (final SIP code 4xx+)"),
+            (chart::ACCENT, "answered"),
+        ],
+    };
+
+    // One column per hour. When the window spans more than one day the
+    // label carries the date too — "14:00" twice would be two
+    // different hours.
+    let multi_day = hours.first().map(|h| h.date()) != hours.last().map(|h| h.date());
+    let mut columns: Vec<Column> = Vec::with_capacity(hours.len());
+    for hour in &hours {
+        let (total, failed) = hour_totals.get(hour).copied().unwrap_or((0, 0));
+        let label = if multi_day {
+            hour.format("%m-%d %H:%M").to_string()
+        } else {
+            hour.format("%H:%M").to_string()
+        };
+        let title = if failed > 0 {
+            format!(
+                "{} \u{2014} {} calls, {} failed",
+                hour.format("%Y-%m-%d %H:%M"),
+                total,
+                failed
+            )
+        } else {
+            format!("{} \u{2014} {} calls", hour.format("%Y-%m-%d %H:%M"), total)
+        };
+        // The column itself: one band per sensor, or the calls that
+        // failed against the ones that were answered.
+        let column = match mode {
+            StackMode::Sensor => {
+                let mut segments: Vec<chart::Segment> = Vec::new();
+                for (i, id) in selected.iter().enumerate() {
+                    if let Some((calls, _)) = cells.get(&(*hour, *id)) {
+                        if *calls > 0 {
+                            segments.push(chart::Segment {
+                                color: chart::series_color(i),
+                                value: *calls as f64,
+                            });
+                        }
+                    }
+                }
+                // The sensors that did not get a band of their own.
+                let other: i64 = cells
+                    .iter()
+                    .filter(|((h, id), _)| h == hour && !selected.contains(id))
+                    .map(|(_, (c, _))| *c)
+                    .sum();
+                if other > 0 {
+                    segments.push(chart::Segment {
+                        color: chart::MUTED,
+                        value: other as f64,
+                    });
+                }
+                Column::multi(label, segments)
+            }
+            StackMode::Result => {
+                let (calls, f) = cells
+                    .iter()
+                    .filter(|((h, _), _)| h == hour)
+                    .fold((0i64, 0i64), |acc, (_, (c, f))| (acc.0 + c, acc.1 + f));
+                Column::stacked(
+                    label,
+                    (f as f64, chart::DANGER),
+                    ((calls - f).max(0) as f64, chart::ACCENT),
+                )
+            }
+        };
+        columns.push(column.with_title(title));
+    }
+
+    // The chart grows with the legend, so a many-sensor chart keeps a
+    // readable plot area instead of being squashed into a sliver.
+    let height = 258 + chart::legend_rows(&legend, 980) * 16;
+    chart::column_chart("Calls per hour", &columns, "calls", &legend, 980, height)
+}
+
 /// The sensor names, keyed by sensor id.
 ///
 /// The `sensors` table is small (one row per probe), and a failure to
 /// read it must not take the dashboard down — the chart then shows the
 /// sensor ids instead of the names.
-async fn sensor_name_map(state: &AppState) -> std::collections::HashMap<u32, String> {
+async fn sensor_name_map(state: &AppState) -> HashMap<u16, String> {
     match crate::sensors::list_all(&state.pool, &state.sensor_schema).await {
         Ok(list) => list
             .into_iter()
-            .map(|s| (s.id_sensor, s.name.unwrap_or_default()))
+            .map(|s| (s.id_sensor as u16, s.name.unwrap_or_default()))
             .collect(),
         Err(e) => {
             tracing::warn!(error = ?e, "could not read the sensor names");
-            std::collections::HashMap::new()
+            HashMap::new()
         }
     }
 }
@@ -495,6 +738,16 @@ mod dashboard_render_tests {
             user: None,
             scope: "2026-09-25 00:00 → 2026-09-25 23:59 · loss ≥ 2%".to_string(),
             list_url: "/?loss_min=2".to_string(),
+            stack_sensor_url: "/dashboard?stack=sensor".to_string(),
+            stack_result_url: "/dashboard?stack=result".to_string(),
+            sensors_top5_url: "/dashboard?stack_sensors=5".to_string(),
+            sensors_top10_url: "/dashboard?stack_sensors=10".to_string(),
+            sensors_all_url: "/dashboard?stack_sensors=all".to_string(),
+            stack_is_sensor: true,
+            sensors_label: "top 5".to_string(),
+            sensors_top5_on: true,
+            sensors_top10_on: false,
+            sensors_all_on: false,
             calls_over_time_svg: chart::column_chart(
                 "Calls per hour",
                 &columns,
@@ -570,6 +823,9 @@ mod dashboard_render_tests {
 
 
 
+
+
+
     /// The scope line says which calls the charts cover — a chart
     /// without it is a chart nobody can trust.
     #[test]
@@ -578,4 +834,134 @@ mod dashboard_render_tests {
         assert!(html.contains("loss ≥ 2%"), "got: {html}");
     }
 
+    /// An hour of the calls-per-hour chart.
+    fn hour(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").expect("a valid hour")
+    }
+
+    /// A point of the calls-per-hour chart.
+    fn point(at: &str, id_sensor: u16, calls: i64, failed: i64) -> stats::SensorPoint {
+        stats::SensorPoint {
+            at: hour(at),
+            id_sensor,
+            calls,
+            failed,
+        }
+    }
+
+    /// The height the chart was drawn at — read back out of the SVG.
+    fn svg_height(svg: &str) -> u32 {
+        let marker = "viewBox=\"0 0 980 ";
+        let at = svg.find(marker).expect("the chart must carry a viewBox");
+        let rest = &svg[at + marker.len()..];
+        let end = rest.find('"').expect("the viewBox must carry a height");
+        rest[..end].parse().expect("the height must be a number")
+    }
+
+    /// The chart stacks by sensor unless the operator says otherwise.
+    #[test]
+    fn the_stack_mode_defaults_to_sensor() {
+        assert_eq!(parse_stack_mode(None), StackMode::Sensor);
+        assert_eq!(parse_stack_mode(Some("sensor")), StackMode::Sensor);
+        assert_eq!(parse_stack_mode(Some("result")), StackMode::Result);
+        assert_eq!(parse_stack_mode(Some("nonsense")), StackMode::Sensor);
+    }
+
+    /// The sensor selection comes from the query string: a count, "all",
+    /// or an explicit list of sensor ids.
+    #[test]
+    fn the_sensor_selection_is_read_from_the_query() {
+        assert_eq!(
+            parse_sensor_selection(None),
+            SensorSelection::Top(DEFAULT_STACK_SENSORS)
+        );
+        assert_eq!(parse_sensor_selection(Some("all")), SensorSelection::All);
+        assert_eq!(parse_sensor_selection(Some("10")), SensorSelection::Top(10));
+        assert_eq!(
+            parse_sensor_selection(Some("1,4,7")),
+            SensorSelection::Explicit(vec![1, 4, 7])
+        );
+        // A silly count is clamped to the most bands the chart can draw.
+        assert_eq!(
+            parse_sensor_selection(Some("99")),
+            SensorSelection::Top(MAX_STACK_SENSORS)
+        );
+        // Nonsense falls back to the default.
+        assert_eq!(
+            parse_sensor_selection(Some("abc")),
+            SensorSelection::Top(DEFAULT_STACK_SENSORS)
+        );
+    }
+
+    /// The calls chart draws one band per sensor, and the sensors that
+    /// did not get a band of their own are folded into "other".
+    #[test]
+    fn the_calls_chart_stacks_one_band_per_sensor() {
+        let points = vec![
+            point("2026-09-25 14:00:00", 1, 10, 2),
+            point("2026-09-25 14:00:00", 2, 5, 1),
+            point("2026-09-25 15:00:00", 1, 7, 0),
+        ];
+        let mut names = HashMap::new();
+        names.insert(1u16, "probe-north".to_string());
+        names.insert(2u16, "probe-south".to_string());
+        let svg = build_calls_chart(
+            &points,
+            StackMode::Sensor,
+            &SensorSelection::Top(1),
+            &names,
+        );
+        // The legend names the sensor that got a band ...
+        assert!(svg.contains("probe-north"), "got: {svg}");
+        // ... and the rest are folded into "other sensors".
+        assert!(svg.contains("other sensors"), "got: {svg}");
+        assert!(
+            !svg.contains("probe-south"),
+            "only the selected sensors get a band: {svg}"
+        );
+        // Two hours, two columns.
+        assert!(svg.contains("14:00"), "got: {svg}");
+        assert!(svg.contains("15:00"), "got: {svg}");
+    }
+
+    /// The failed/answered split is still one click away.
+    #[test]
+    fn the_calls_chart_can_split_by_result() {
+        let points = vec![point("2026-09-25 14:00:00", 1, 10, 4)];
+        let svg = build_calls_chart(
+            &points,
+            StackMode::Result,
+            &SensorSelection::Top(DEFAULT_STACK_SENSORS),
+            &HashMap::new(),
+        );
+        assert!(svg.contains("failed"), "got: {svg}");
+        assert!(svg.contains("answered"), "got: {svg}");
+    }
+
+    /// A legend with many sensors needs more than one row — the chart
+    /// must grow with it, or the plot area is squashed into a sliver.
+    #[test]
+    fn a_tall_legend_gets_a_taller_chart() {
+        let one = vec![point("2026-09-25 14:00:00", 1, 10, 0)];
+        let mut names: HashMap<u16, String> = HashMap::new();
+        names.insert(1u16, "probe-1".to_string());
+        let small = build_calls_chart(&one, StackMode::Sensor, &SensorSelection::All, &names);
+
+        let points: Vec<stats::SensorPoint> = (0..12)
+            .map(|i| point("2026-09-25 14:00:00", i + 1, 10, 0))
+            .collect();
+        let many_names: HashMap<u16, String> = (0..12)
+            .map(|i| (i + 1, format!("sniffer-probe-{:02}", i + 1)))
+            .collect();
+        let big = build_calls_chart(
+            &points,
+            StackMode::Sensor,
+            &SensorSelection::All,
+            &many_names,
+        );
+        assert!(
+            svg_height(&big) > svg_height(&small),
+            "the chart must grow with the legend: {big}"
+        );
+    }
 }

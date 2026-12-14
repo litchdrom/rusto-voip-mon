@@ -83,6 +83,31 @@
   .dash details[open] > summary {
     margin-bottom: 12px;
   }
+  .dash-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 10px;
+    font-size: 0.85rem;
+  }
+  .dash-controls span.muted {
+    white-space: nowrap;
+  }
+  .dash-controls a {
+    border: 1px solid var(--border, #2a3142);
+    border-radius: 999px;
+    padding: 1px 10px;
+    text-decoration: none;
+    color: var(--fg, #e6e9ef);
+    white-space: nowrap;
+  }
+  .dash-controls a.on {
+    background: var(--accent, #4a9eff);
+    border-color: var(--accent, #4a9eff);
+    color: #0b0e14;
+    font-weight: 600;
+  }
 </style>
 {% endblock %}
 {% block content %}
@@ -102,6 +127,18 @@
   {% endif %}
 
   <section class="card chart-card chart-wide">
+    {# The chart's two dimensions are plain links — the page needs no
+       JavaScript, and every link carries the current filter with it. #}
+    <div class="dash-controls">
+      <span class="muted">split by</span>
+      <a href="{{ stack_sensor_url }}"{% if stack_is_sensor %} class="on"{% endif %}>sensor</a>
+      <a href="{{ stack_result_url }}"{% if !stack_is_sensor %} class="on"{% endif %}>result</a>
+      <span class="muted">sensors</span>
+      <a href="{{ sensors_top5_url }}"{% if sensors_top5_on %} class="on"{% endif %}>top 5</a>
+      <a href="{{ sensors_top10_url }}"{% if sensors_top10_on %} class="on"{% endif %}>top 10</a>
+      <a href="{{ sensors_all_url }}"{% if sensors_all_on %} class="on"{% endif %}>all</a>
+      <span class="muted">(now: {{ sensors_label }})</span>
+    </div>
     {{ calls_over_time_svg|safe }}
   </section>
 

@@ -20,6 +20,28 @@ pub const WARN: &str = "var(--warn, #fbbf24)";
 pub const SUCCESS: &str = "var(--success, #4ade80)";
 pub const MUTED: &str = "var(--fg-muted, #8a93a6)";
 
+/// A categorical palette for multi-series charts — distinct hues that
+/// stay apart on the dark background. The first four are the theme's
+/// own colours; the rest are picked to sit next to them without
+/// collapsing into one another.
+pub const SERIES: [&str; 10] = [
+    "var(--accent, #4a9eff)",
+    "var(--success, #4ade80)",
+    "var(--warn, #fbbf24)",
+    "var(--danger, #ff5470)",
+    "#c084fc",
+    "#22d3ee",
+    "#fb923c",
+    "#a3e635",
+    "#f472b6",
+    "#94a3b8",
+];
+
+/// The colour of the n-th series.
+pub fn series_color(n: usize) -> &'static str {
+    SERIES[n % SERIES.len()]
+}
+
 /// The chart's own stylesheet, embedded in every SVG.
 fn svg_style() -> &'static str {
     "<style>\
@@ -59,6 +81,16 @@ impl Column {
             label: label.into(),
             title: String::new(),
             segments: vec![Segment { color, value }],
+        }
+    }
+
+    /// A column with any number of bands — the stacked
+    /// series of a multi-sensor chart.
+    pub fn multi(label: impl Into<String>, segments: Vec<Segment>) -> Self {
+        Self {
+            label: label.into(),
+            title: String::new(),
+            segments,
         }
     }
 
@@ -179,15 +211,64 @@ fn nice_max(v: f64) -> f64 {
     step * base
 }
 
-/// The legend row, drawn inside the SVG so it cannot be separated
-/// from the chart it explains.
-fn svg_legend(items: &[(&str, &str)], y: f64) -> String {
+/// How far apart two legend rows sit.
+const LEGEND_ROW_H: f64 = 16.0;
+
+/// The width one legend entry takes.
+fn legend_item_width(label: &str) -> f64 {
+    // A rough advance width — 11px text averages ~6.2px a glyph.
+    15.0 + label.chars().count() as f64 * 6.2 + 20.0
+}
+
+/// How many rows the legend needs at this width.
+///
+/// Public so the caller can size the chart to the legend it is about to
+/// draw — a chart with a tall legend needs a taller plot
+/// area, not a squashed one.
+pub fn legend_rows(items: &[(&str, &str)], width: u32) -> u32 {
+    if items.is_empty() {
+        return 0;
+    }
+    let max_x = width as f64 - 8.0;
+    let mut x = 4.0f64;
+    let mut rows = 1u32;
+    let mut first = true;
+    for (_, label) in items {
+        let w = legend_item_width(label);
+        if !first && x + w > max_x {
+            x = 4.0;
+            rows += 1;
+        }
+        first = false;
+        x += w;
+    }
+    rows
+}
+
+/// The legend, drawn inside the SVG so it cannot be separated from the
+/// chart it explains. A chart with many series wraps the legend into
+/// as many rows as it needs.
+fn svg_legend(items: &[(&str, &str)], width: u32, bottom_y: f64) -> String {
     if items.is_empty() {
         return String::new();
     }
+    let rows = legend_rows(items, width) as f64;
     let mut out = String::from("<g>");
+    let max_x = width as f64 - 8.0;
     let mut x = 4.0f64;
+    // The rows grow upwards, so the first items have to start on the top
+    // row \u{2014} otherwise the legend reads bottom-up.
+    let mut row = 0.0f64;
+    let mut y = bottom_y - (rows - 1.0) * LEGEND_ROW_H;
+    let mut first = true;
     for (color, label) in items {
+        let w = legend_item_width(label);
+        if !first && x + w > max_x {
+            x = 4.0;
+            row += 1.0;
+            y = bottom_y - (rows - 1.0 - row) * LEGEND_ROW_H;
+        }
+        first = false;
         out.push_str(&format!(
             "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{color}\"/>",
             y - 9.0
@@ -197,8 +278,7 @@ fn svg_legend(items: &[(&str, &str)], y: f64) -> String {
             x + 15.0,
             esc(label)
         ));
-        // A rough advance width — 11px text averages ~6.2px a glyph.
-        x += 15.0 + label.chars().count() as f64 * 6.2 + 20.0;
+        x += w;
     }
     out.push_str("</g>");
     out
@@ -223,9 +303,9 @@ pub fn column_chart(
     const RIGHT: u32 = 14;
     const TOP: u32 = 38;
     const BOTTOM: u32 = 30;
-    const LEGEND_H: u32 = 26;
 
-    let legend_h = if legend.is_empty() { 0 } else { LEGEND_H };
+    let legend_h = legend_rows(legend, width) * LEGEND_ROW_H as u32
+        + if legend.is_empty() { 0 } else { 8 };
     let plot_w = width.saturating_sub(LEFT + RIGHT).max(1);
     let plot_h = height.saturating_sub(TOP + BOTTOM + legend_h).max(1);
     let max = columns.iter().map(|c| c.total()).fold(0.0f64, f64::max);
@@ -330,7 +410,7 @@ pub fn column_chart(
     }
 
     if legend_h > 0 {
-        svg.push_str(&svg_legend(legend, (height - 8) as f64));
+        svg.push_str(&svg_legend(legend, width, (height - 8) as f64));
     }
     svg.push_str("</svg>");
     svg
@@ -352,9 +432,9 @@ pub fn bar_chart(
     const RIGHT: u32 = 70;
     const TOP: u32 = 38;
     const BOTTOM: u32 = 12;
-    const LEGEND_H: u32 = 26;
 
-    let legend_h = if legend.is_empty() { 0 } else { LEGEND_H };
+    let legend_h = legend_rows(legend, width) * LEGEND_ROW_H as u32
+        + if legend.is_empty() { 0 } else { 8 };
     let height = TOP + rows_len(bars) * row_h + BOTTOM + legend_h;
     let plot_x = LABEL_W + 10;
     let plot_w = width.saturating_sub(plot_x + RIGHT).max(10);
@@ -412,7 +492,7 @@ pub fn bar_chart(
     }
 
     if legend_h > 0 {
-        svg.push_str(&svg_legend(legend, (height - 8) as f64));
+        svg.push_str(&svg_legend(legend, width, (height - 8) as f64));
     }
     svg.push_str("</svg>");
     svg
@@ -490,6 +570,23 @@ mod tests {
         assert!(svg.contains("answered"), "got: {svg}");
         // The swatches are rectangles inside the SVG, not HTML spans.
         assert!(svg.contains("<rect x=\"4.0\""), "got: {svg}");
+    }
+
+    #[test]
+    fn a_long_legend_wraps_into_several_rows() {
+        let items: Vec<(&str, &str)> = (0..12)
+            .map(|i| (ACCENT, "a rather long sensor name"))
+            .collect();
+        assert!(legend_rows(&items, 480) > 1, "the legend must wrap");
+        // A short legend fits on one row.
+        assert_eq!(legend_rows(&[(ACCENT, "one")], 480), 1);
+    }
+
+    #[test]
+    fn the_series_palette_wraps_around() {
+        assert_eq!(series_color(0), SERIES[0]);
+        assert_eq!(series_color(SERIES.len()), SERIES[0]);
+        assert_ne!(series_color(0), series_color(1));
     }
 
     #[test]

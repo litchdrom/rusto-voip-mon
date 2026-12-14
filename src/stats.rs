@@ -15,15 +15,15 @@ use sqlx::Row;
 use crate::cdr::{cdr_from_clause, NormalizedFilters};
 use crate::db::{IpColumnShape, ReasonSchema};
 
-/// One bucket of the calls-over-time chart.
+/// One hour's worth of calls, for one sensor.
 #[derive(Debug, Clone)]
-pub struct TimePoint {
-    /// The hour, in the operator's timezone ("14:00").
-    pub label: String,
-    /// The full stamp, for the hover title ("2026-09-25 14:00").
-    pub title: String,
+pub struct SensorPoint {
+    /// The hour, in the operator's timezone.
+    pub at: NaiveDateTime,
+    /// The sensor the calls came through. 0 = no sensor.
+    pub id_sensor: u16,
     /// Every call in the bucket.
-    pub total: i64,
+    pub calls: i64,
     /// The calls that ended on a SIP response of 4xx or worse.
     pub failed: i64,
 }
@@ -94,27 +94,32 @@ fn to_operator_time(stored: NaiveDateTime, op_tz_secs: i32, db_tz_secs: i32) -> 
     stored + Duration::seconds((op_tz_secs - db_tz_secs) as i64)
 }
 
-/// Calls per hour, with the failed ones split out.
+/// Calls per hour, split by sensor.
+///
+/// One query for the whole chart: the rows are grouped by (hour,
+/// sensor) and the caller decides how to stack them — one band per
+/// sensor, or the failed calls against the answered ones.
 ///
 /// The buckets are whole hours of the **stored** clock (the database
 /// timezone), then re-labelled in the operator's timezone. Bucketing in
 /// the database's own naive time keeps the query free of session-TZ
 /// surprises — `UNIX_TIMESTAMP()` would read the DATETIME in the MySQL
 /// session timezone, which is not the operator's.
-pub async fn calls_over_time(
+pub async fn calls_over_time_by_sensor(
     pool: &MySqlPool,
     f: &NormalizedFilters,
     ip_shape: IpColumnShape,
     op_tz_secs: i32,
     db_tz_secs: i32,
     reason_schema: &ReasonSchema,
-) -> Result<Vec<TimePoint>, sqlx::Error> {
+) -> Result<Vec<SensorPoint>, sqlx::Error> {
     let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
     let sql = format!(
         "SELECT DATE_FORMAT(cdr.calldate, '%Y-%m-%d %H:00:00') AS bucket, \
-                COUNT(*) AS total, \
+                cdr.id_sensor AS id_sensor, \
+                COUNT(*) AS calls, \
                 CAST(SUM(CASE WHEN cdr.lastSIPresponseNum >= 400 THEN 1 ELSE 0 END) AS SIGNED) AS failed \
-         FROM {} {where_sql} GROUP BY bucket ORDER BY bucket",
+         FROM {} {where_sql} GROUP BY bucket, id_sensor ORDER BY bucket, id_sensor",
         cdr_from_clause(reason_schema)
     );
     let q = crate::bind_filters!(sqlx::query(&sql), &binds);
@@ -123,15 +128,15 @@ pub async fn calls_over_time(
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let bucket: String = row.try_get("bucket")?;
-        let total: i64 = row.try_get("total")?;
+        let id_sensor: Option<u16> = row.try_get("id_sensor")?;
+        let calls: i64 = row.try_get("calls")?;
         let failed: i64 = row.try_get("failed")?;
         let stored = NaiveDateTime::parse_from_str(&bucket, "%Y-%m-%d %H:%M:%S")
             .unwrap_or_default();
-        let local = to_operator_time(stored, op_tz_secs, db_tz_secs);
-        out.push(TimePoint {
-            label: local.format("%H:%M").to_string(),
-            title: local.format("%Y-%m-%d %H:%M").to_string(),
-            total,
+        out.push(SensorPoint {
+            at: to_operator_time(stored, op_tz_secs, db_tz_secs),
+            id_sensor: id_sensor.unwrap_or(0),
+            calls,
             failed,
         });
     }
