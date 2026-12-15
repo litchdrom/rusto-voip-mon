@@ -104,6 +104,30 @@
   table.qual-table tr:hover td {
     background: var(--bg-elev-2, #232938);
   }
+  /* The composition bar: one segment per (code, reason) pair, so the
+     colour shows the class and the hover shows what it meant. */
+  table.qual-table td.mix .mx-bar {
+    display: inline-flex;
+    width: 190px;
+    vertical-align: middle;
+  }
+  table.qual-table td.mix .mixbar {
+    display: inline-block;
+    width: 110px;
+    vertical-align: middle;
+  }
+  table.qual-table td.mix .mixbar .track {
+    display: block;
+    background: var(--bg-elev-2, #232938);
+    border-radius: 3px;
+    height: 10px;
+    overflow: hidden;
+  }
+  table.qual-table td.mix .mixbar .fill {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+  }
   .pill.ok {
     color: var(--success, #4ade80);
     border-color: var(--success, #4ade80);
@@ -129,34 +153,6 @@
     color: var(--fg-muted, #8a93a6);
     margin: 2px 0 0;
   }
-  .qual-bars {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    margin-top: 8px;
-  }
-  .qual-bar {
-    display: grid;
-    grid-template-columns: 92px 1fr 84px;
-    gap: 10px;
-    align-items: center;
-    font-size: 0.82rem;
-  }
-  .qual-bar .track {
-    background: var(--bg-elev-2, #232938);
-    border-radius: 3px;
-    height: 10px;
-    overflow: hidden;
-  }
-  .qual-bar .fill {
-    display: block;
-    height: 100%;
-    border-radius: 3px;
-  }
-  .qual-bar .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
   .qual-live {
     display: inline-flex;
     align-items: center;
@@ -180,10 +176,10 @@
 <div class="qual">
   <div class="page-header">
     <div>
-      <h1 class="qual-title">Quality — code composition</h1>
+      <h1 class="qual-title">Quality — SIP code composition</h1>
       <p class="muted qual-scope">
-        {{ scope }} &middot; {{ dimension_label }} ({{ side_label }}) &middot; window
-        {{ window_label }} &middot; bucket {{ bucket_label }} &middot; times in
+        {{ scope }} &middot; {{ dimension_label }}{% if side_applies %} ({{ side_label }}){% endif %}
+        &middot; window {{ window_label }} &middot; bucket {{ bucket_label }} &middot; times in
         <strong>{{ tz_label }}</strong> &middot; as of {{ generated_at }}
       </p>
     </div>
@@ -206,12 +202,14 @@
   <section class="qual-card">
     <div class="qual-controls">
       <span class="muted">dimension</span>
-      <a href="{{ dim_number_url }}"{% if is_number %} class="on"{% endif %}>phone number</a>
       <a href="{{ dim_ip_url }}"{% if is_ip %} class="on"{% endif %}>signalling IP</a>
+      <a href="{{ dim_sensor_url }}"{% if is_sensor %} class="on"{% endif %}>sensor</a>
+      {% if side_applies %}
       <span class="qual-sep"></span>
       <span class="muted">side</span>
       <a href="{{ side_caller_url }}"{% if is_caller %} class="on"{% endif %}>caller</a>
       <a href="{{ side_callee_url }}"{% if is_callee %} class="on"{% endif %}>called</a>
+      {% endif %}
     </div>
     <div class="qual-controls">
       <span class="muted">window</span>
@@ -236,9 +234,11 @@
       {% endfor %}
     </div>
     <p class="qual-note">
-      The answer rate is 2xx over every call in the window — a call with no
-      recorded SIP response counts as not answered. The change is measured
-      against {{ baseline_label }}.
+      The composition is built from the SIP code <em>and</em> its termination
+      reason — 486 &ldquo;Busy Here&rdquo; and 486 &ldquo;User busy&rdquo; are
+      different findings. The answer rate is 2xx over every call in the window
+      (a call with no recorded SIP response counts as not answered), and the
+      change is measured against {{ baseline_label }}.
     </p>
   </section>
 
@@ -292,11 +292,8 @@
           <th class="num">answer rate</th>
           <th class="num">change</th>
           <th class="num">volume</th>
-          <th class="num">2xx</th>
-          <th class="num">3xx</th>
-          <th class="num">4xx</th>
-          <th class="num">5xx/6xx</th>
-          <th class="num">no reply</th>
+          <th>composition</th>
+          <th>top failure</th>
           <th></th>
         </tr>
       </thead>
@@ -309,11 +306,13 @@
           <td class="num">{{ r.answer_pct }}</td>
           <td class="num qual-{{ r.delta_class }}">{{ r.delta_text }}</td>
           <td class="num qual-muted">{{ r.volume_text }}</td>
-          <td class="num">{{ r.c2xx }}</td>
-          <td class="num">{{ r.c3xx }}</td>
-          <td class="num">{{ r.c4xx }}</td>
-          <td class="num">{{ r.c5xx }}</td>
-          <td class="num">{{ r.cnone }}</td>
+          <td class="mix">{{ r.bar_html|safe }}</td>
+          <td class="mono">
+            {{ r.failure_label }}
+            {% if r.failure_calls > 0 %}
+            <span class="qual-muted">{{ r.failure_calls }}</span>
+            {% endif %}
+          </td>
           <td>
             <a href="{{ r.drill_url }}">why &rarr;</a>
             &middot; <a href="{{ r.list_url }}">list</a>
@@ -324,7 +323,7 @@
     </table>
   </section>
 
-  {# The drill-down: the exact codes behind one member. #}
+  {# The drill-down: the exact codes and reasons behind one member. #}
   {% if let Some(d) = drill %}
   <section class="qual-card">
     <h2>{{ d.member }} — why</h2>
@@ -334,17 +333,30 @@
       &middot;
       <a href="{{ d.close_url }}">close</a>
     </p>
-    <div class="qual-bars">
-      {% for c in d.codes %}
-      <div class="qual-bar">
-        <span class="mono">{{ c.code }}</span>
-        <span class="track">
-          <span class="fill" style="width:{{ c.share }};background:var(--{{ c.css }}, #8a93a6)"></span>
-        </span>
-        <span class="num">{{ c.calls }} &middot; {{ c.share }}</span>
-      </div>
-      {% endfor %}
-    </div>
+    <table class="qual-table">
+      <thead>
+        <tr>
+          <th>code</th>
+          <th>reason</th>
+          <th class="num">calls</th>
+          <th class="num">share</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in d.codes %}
+        <tr>
+          <td class="mono">{{ c.code }}</td>
+          <td>{{ c.reason }}</td>
+          <td class="num">{{ c.calls }}</td>
+          <td class="num">{{ c.share }}</td>
+          <td class="mix">
+            <span class="mixbar"><span class="track"><span class="fill" style="width:{{ c.share }};background:var(--{{ c.css }}, #8a93a6)"></span></span></span>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
     {% if !d.reasons.is_empty() %}
     <h3 style="font-size:.85rem;margin:14px 0 2px">Termination reasons</h3>
     <table class="qual-table">

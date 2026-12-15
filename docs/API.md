@@ -283,8 +283,8 @@ filters — `caller`, `src_ip`, `sip_code`, `loss_min`, …) and adds its own:
 
 | Parameter | Values | Default | Meaning |
 |---|---|---|---|
-| `dim` | `number` \| `ip` | `number` | the dimension the calls are grouped by: phone numbers or signalling IPs |
-| `side` | `caller` \| `called` | `caller` | which side of the call the member is taken from |
+| `dim` | `ip` \| `sensor` | `ip` | the dimension the calls are grouped by: signalling IPs or sensors |
+| `side` | `caller` \| `called` | `caller` | which side of the call the IP is taken from (the sensor dimension has no side) |
 | `window` | `15` \| `30` \| `60` \| `180` \| `360` \| `1440` | `60` | the length of the window, in minutes (15 min is the floor) |
 | `bucket` | `15` \| `30` \| `60` | `15` | the bucket size of the timeline, in minutes |
 | `baseline` | `prev` \| `yesterday` \| `none` | `prev` | what the change is measured against |
@@ -297,15 +297,21 @@ fixed range. The baseline window is the previous window of the same length
 (`none`).
 
 ```bash
-# The last 15 minutes, per caller number, against the previous 15 minutes
-curl -fsS -b cookies.txt "$HOST/quality?window=15&dim=number&side=caller" | head -c 2000
+# The last 15 minutes, per signalling IP, against the previous 15 minutes
+curl -fsS -b cookies.txt "$HOST/quality?window=15&dim=ip&side=caller" | head -c 2000
 
-# The same window, but per signalling IP, against yesterday
-curl -fsS -b cookies.txt "$HOST/quality?window=60&dim=ip&baseline=yesterday" | head -c 2000
+# The same window, but per sensor, against yesterday
+curl -fsS -b cookies.txt "$HOST/quality?window=60&dim=sensor&baseline=yesterday" | head -c 2000
 
 # The drill-down of one member
-curl -fsS -b cookies.txt "$HOST/quality?window=60&member=%2B15551234567" | head -c 2000
+curl -fsS -b cookies.txt "$HOST/quality?window=60&member=10.30.2.9" | head -c 2000
 ```
+
+The composition is built from the **SIP code *and* its termination
+reason** — 486 "Busy Here" and 486 "User busy" are different findings, so
+they are different rows, different bar segments and different tooltips. The
+reasons are also aggregated on their own, so a "Busy Here" coming from every
+code stands out.
 
 The **answer rate** is the headline metric: 2xx over every call in the
 window, with a call that has no recorded SIP response counted as not

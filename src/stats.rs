@@ -12,7 +12,7 @@ use chrono::{Duration, NaiveDateTime};
 use sqlx::MySqlPool;
 use sqlx::Row;
 
-use crate::cdr::{cdr_from_clause, NormalizedFilters};
+use crate::cdr::{cdr_from_clause, FilterBind, NormalizedFilters};
 use crate::db::{IpColumnShape, ReasonSchema};
 
 /// One hour's worth of calls, for one sensor.
@@ -481,33 +481,26 @@ pub fn fmt_talk(secs: i64) -> String {
 
 /// The dimension the code composition is grouped by.
 ///
-/// A phone number and an IP address answer different questions, so
-/// they are separate dimensions rather than one vague "peer": the
-/// number says *who*, the address says *from where*.
+/// A signalling IP and a sensor answer different questions, so they are
+/// separate dimensions: the address says *from where*, the probe says
+/// *through what*. Phone numbers are deliberately not one of them — the
+/// numbers live in the CDR list, where they can be filtered and read one
+/// call at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberDimension {
-    /// The phone number on one side of the call (`cdr.caller` /
-    /// `cdr.called`).
-    Number,
     /// The SIP signalling IP on one side of the call
     /// (`cdr.sipcallerip` / `cdr.sipcalledip`).
     Ip,
+    /// The sensor that sniffed the call (`cdr.id_sensor`).
+    Sensor,
 }
 
 impl MemberDimension {
     /// What the dimension is called on the page.
     pub fn label(self) -> &'static str {
         match self {
-            MemberDimension::Number => "phone number",
             MemberDimension::Ip => "signalling IP",
-        }
-    }
-
-    /// The short name of the dimension, for the control links.
-    pub fn short(self) -> &'static str {
-        match self {
-            MemberDimension::Number => "number",
-            MemberDimension::Ip => "IP",
+            MemberDimension::Sensor => "sensor",
         }
     }
 
@@ -515,16 +508,17 @@ impl MemberDimension {
     ///
     /// The IP column is stored either as an `INT UNSIGNED` or as a
     /// `VARBINARY(16)`, so the conversion back to a readable address
-    /// happens in SQL -- the column's own shape decides which
-    /// function does it.
+    /// happens in SQL — the column's own shape decides which function
+    /// does it. The sensor id is cast to text, so every dimension reads
+    /// back as a string.
     pub fn select_expr(self, side: NumberSide, ip_shape: IpColumnShape) -> String {
         match self {
-            MemberDimension::Number => format!("cdr.{}", side.column()),
             MemberDimension::Ip => format!(
                 "{}(cdr.{})",
                 ip_shape.inet_to_string_function(),
                 side.ip_column()
             ),
+            MemberDimension::Sensor => "COALESCE(CAST(cdr.id_sensor AS CHAR), '0')".to_string(),
         }
     }
 
@@ -539,18 +533,11 @@ impl MemberDimension {
         side: NumberSide,
         ip_shape: IpColumnShape,
         members: &[String],
-    ) -> (String, Vec<String>) {
+    ) -> (String, Vec<FilterBind>) {
         if members.is_empty() {
             return (String::new(), Vec::new());
         }
         match self {
-            MemberDimension::Number => {
-                let cols = members.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                (
-                    format!("cdr.{} IN ({cols})", side.column()),
-                    members.to_vec(),
-                )
-            }
             MemberDimension::Ip => {
                 let f = ip_shape.inet_function();
                 let cols = members
@@ -560,7 +547,21 @@ impl MemberDimension {
                     .join(",");
                 (
                     format!("cdr.{} IN ({cols})", side.ip_column()),
-                    members.to_vec(),
+                    members.iter().map(|m| FilterBind::Str(m.clone())).collect(),
+                )
+            }
+            MemberDimension::Sensor => {
+                let ids: Vec<u16> = members
+                    .iter()
+                    .filter_map(|m| m.parse::<u16>().ok())
+                    .collect();
+                if ids.is_empty() {
+                    return (String::new(), Vec::new());
+                }
+                let cols = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                (
+                    format!("cdr.id_sensor IN ({cols})"),
+                    ids.into_iter().map(FilterBind::U16).collect(),
                 )
             }
         }
@@ -568,23 +569,30 @@ impl MemberDimension {
 }
 
 /// One row of the member composition: one member, one time bucket, one
-/// final SIP response code.
+/// final SIP response code — and the reason behind it.
 #[derive(Debug, Clone)]
 pub struct MemberCodeCell {
     /// The start of the bucket, in the operator's timezone.
     pub at: NaiveDateTime,
-    /// The member the calls belong to -- a phone number or an IP.
+    /// The member the calls belong to — a signalling IP or a sensor id.
     pub member: String,
     /// The final SIP response code. 0 = none recorded.
     pub code: u16,
-    /// How many calls ended on that code.
+    /// The termination reason behind the code.
+    ///
+    /// The reason travels with the code because the same code means
+    /// different things with different reasons: 486 "Busy Here" is a
+    /// peer that is busy, 503 "No route to destination" is a routing
+    /// problem, and the codes alone would not tell them apart.
+    pub reason: String,
+    /// How many calls ended on that code and reason.
     pub calls: i64,
 }
 
 /// How many calls one member carried in a window.
 #[derive(Debug, Clone)]
 pub struct MemberTotal {
-    /// The member -- a phone number or an IP address.
+    /// The member — a signalling IP or a sensor id.
     pub member: String,
     /// The calls it carried.
     pub calls: i64,
@@ -612,9 +620,9 @@ pub struct MemberCodeRow {
 /// The SQL expression that renders a termination reason as text.
 ///
 /// The reason text lives in the `cdr_reason` lookup table, which only
-/// exists on installs that enabled it -- so the expression follows the
+/// exists on installs that enabled it — so the expression follows the
 /// live schema, the same way the CDR list's own columns do.
-fn reason_text_expression(schema: &ReasonSchema) -> String {
+pub fn reason_text_expression(schema: &ReasonSchema) -> String {
     match (schema.lookup, schema.q850_text_id_col, schema.sip_text_id_col) {
         (true, Some(_), Some(_)) => "COALESCE(rq.reason, rs.reason)".to_string(),
         (true, Some(_), None) => "rq.reason".to_string(),
@@ -627,8 +635,8 @@ fn reason_text_expression(schema: &ReasonSchema) -> String {
 ///
 /// This is the page's working set: the matrix, the table and the
 /// drill-down talk about these members and no others. A window with
-/// thousands of phone numbers on it cannot be drawn, and the members
-/// that matter are the ones carrying the traffic.
+/// thousands of addresses on it cannot be drawn, and the members that
+/// matter are the ones carrying the traffic.
 pub async fn top_members(
     pool: &MySqlPool,
     f: &NormalizedFilters,
@@ -642,8 +650,8 @@ pub async fn top_members(
 ) -> Result<Vec<MemberTotal>, sqlx::Error> {
     let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
     let expr = dim.select_expr(side, ip_shape);
-    // An unrecorded address is not a member -- it would otherwise
-    // show up as a row of its own on the page.
+    // An unrecorded address is not a member — it would otherwise show
+    // up as a row of its own on the page.
     let where_sql = with_extra(
         &where_sql,
         &format!("({expr}) IS NOT NULL AND ({expr}) <> '' AND ({expr}) <> '0.0.0.0'"),
@@ -692,21 +700,22 @@ pub async fn composition_by_member(
     let expr = dim.select_expr(side, ip_shape);
     let (mfilter, mbinds) = dim.member_filter(side, ip_shape, members);
     let where_sql = with_extra(&where_sql, &format!("({mfilter})"));
+    let reason_expr = reason_text_expression(reason_schema);
     let sql = format!(
         "SELECT DATE_FORMAT(DATE_SUB(cdr.calldate, INTERVAL (MINUTE(cdr.calldate) MOD {bucket_minutes}) MINUTE), '%Y-%m-%d %H:%i:00') AS bucket, \
                 {expr} AS member, \
                 cdr.lastSIPresponseNum AS code, \
+                {reason_expr} AS reason, \
                 COUNT(*) AS calls \
-         FROM {from} {where_sql} GROUP BY bucket, member, code ORDER BY member, bucket, code",
+         FROM {from} {where_sql} GROUP BY bucket, member, code, reason ORDER BY member, bucket, code, reason",
         bucket_minutes = bucket_minutes,
         expr = expr,
+        reason_expr = reason_expr,
         from = cdr_from_clause(reason_schema),
         where_sql = where_sql,
     );
-    let mut q = crate::bind_filters!(sqlx::query(&sql), &binds);
-    for m in mbinds {
-        q = q.bind(m);
-    }
+    let q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    let q = crate::bind_filters!(q, &mbinds);
     let rows = q.fetch_all(pool).await?;
 
     let mut out = Vec::with_capacity(rows.len());
@@ -714,12 +723,14 @@ pub async fn composition_by_member(
         let bucket: String = row.try_get("bucket")?;
         let member: String = row.try_get("member")?;
         let code: Option<u16> = row.try_get("code")?;
+        let reason: Option<String> = row.try_get("reason")?;
         let calls: i64 = row.try_get("calls")?;
         let stored = NaiveDateTime::parse_from_str(&bucket, "%Y-%m-%d %H:%M:00").unwrap_or_default();
         out.push(MemberCodeCell {
             at: to_operator_time(stored, op_tz_secs, db_tz_secs),
             member,
             code: code.unwrap_or(0),
+            reason: reason.unwrap_or_default(),
             calls,
         });
     }
@@ -728,7 +739,7 @@ pub async fn composition_by_member(
 
 /// The code composition of the given members over a whole window.
 ///
-/// This is the baseline's shape -- the same numbers the current
+/// This is the baseline's shape — the same numbers the current
 /// window's cells add up to, but without the per-bucket split.
 pub async fn member_code_totals(
     pool: &MySqlPool,
@@ -755,10 +766,8 @@ pub async fn member_code_totals(
         from = cdr_from_clause(reason_schema),
         where_sql = where_sql,
     );
-    let mut q = crate::bind_filters!(sqlx::query(&sql), &binds);
-    for m in mbinds {
-        q = q.bind(m);
-    }
+    let q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    let q = crate::bind_filters!(q, &mbinds);
     let rows = q.fetch_all(pool).await?;
 
     let mut out = Vec::with_capacity(rows.len());
@@ -778,8 +787,8 @@ pub async fn member_code_totals(
 /// The codes and termination reasons of one member.
 ///
 /// This is the drill-down: the composition says *that* a member is
-/// failing, this says *why* -- which code, and what the other end
-/// said when it hung up.
+/// failing, this says *why* — which code, and what the other end said
+/// when it hung up.
 pub async fn member_code_breakdown(
     pool: &MySqlPool,
     f: &NormalizedFilters,
@@ -803,10 +812,8 @@ pub async fn member_code_breakdown(
         from = cdr_from_clause(reason_schema),
         where_sql = where_sql,
     );
-    let mut q = crate::bind_filters!(sqlx::query(&sql), &binds);
-    for m in mbinds {
-        q = q.bind(m);
-    }
+    let q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    let q = crate::bind_filters!(q, &mbinds);
     let q = q.bind(limit);
     let rows = q.fetch_all(pool).await?;
 
@@ -875,19 +882,11 @@ mod tests {
         assert_eq!(NumberSide::Callee.ip_column(), "sipcalledip");
     }
 
-    /// The two dimensions read different columns -- a number is not
-    /// an address, and the page must never pretend otherwise.
+    /// The two dimensions read different columns — an address is not
+    /// a sensor, and the page must never pretend otherwise.
     #[test]
     fn the_dimension_reads_its_own_column() {
-        assert_eq!(
-            MemberDimension::Number.select_expr(NumberSide::Caller, IpColumnShape::LegacyInt),
-            "cdr.caller"
-        );
-        assert_eq!(
-            MemberDimension::Number.select_expr(NumberSide::Callee, IpColumnShape::LegacyInt),
-            "cdr.called"
-        );
-        // The IP dimension renders the address as text -- with the
+        // The IP dimension renders the address as text — with the
         // function the live column shape needs.
         assert_eq!(
             MemberDimension::Ip.select_expr(NumberSide::Caller, IpColumnShape::LegacyInt),
@@ -897,27 +896,36 @@ mod tests {
             MemberDimension::Ip.select_expr(NumberSide::Callee, IpColumnShape::Varbinary),
             "INET6_NTOA(cdr.sipcalledip)"
         );
+        // The sensor dimension reads the probe the call was sniffed by.
+        assert_eq!(
+            MemberDimension::Sensor.select_expr(NumberSide::Caller, IpColumnShape::LegacyInt),
+            "COALESCE(CAST(cdr.id_sensor AS CHAR), '0')"
+        );
     }
 
-    /// The member filter binds the members as plain values -- the IP
+    /// The member filter binds the members as plain values — the IP
     /// variant converts them back into the column's own type, so the
     /// comparison still uses the index.
     #[test]
     fn the_member_filter_binds_the_members() {
-        let members = vec!["+15551234567".to_string(), "+15559876543".to_string()];
-        let (sql, binds) =
-            MemberDimension::Number.member_filter(NumberSide::Caller, IpColumnShape::LegacyInt, &members);
-        assert_eq!(sql, "cdr.caller IN (?,?)");
-        assert_eq!(binds, members);
-
+        let members = vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()];
         let (sql, binds) =
             MemberDimension::Ip.member_filter(NumberSide::Callee, IpColumnShape::Varbinary, &members);
         assert_eq!(sql, "cdr.sipcalledip IN (INET6_ATON(?),INET6_ATON(?))");
-        assert_eq!(binds, members);
+        assert_eq!(binds.len(), 2);
+        assert!(matches!(binds[0], FilterBind::Str(_)));
 
-        // No members, no clause -- an empty IN () is a SQL error.
+        // The sensor dimension binds the ids as numbers.
+        let sensors = vec!["3".to_string(), "7".to_string()];
         let (sql, binds) =
-            MemberDimension::Number.member_filter(NumberSide::Caller, IpColumnShape::LegacyInt, &[]);
+            MemberDimension::Sensor.member_filter(NumberSide::Caller, IpColumnShape::LegacyInt, &sensors);
+        assert_eq!(sql, "cdr.id_sensor IN (?,?)");
+        assert_eq!(binds.len(), 2);
+        assert!(matches!(binds[0], FilterBind::U16(3)));
+
+        // No members, no clause — an empty IN () is a SQL error.
+        let (sql, binds) =
+            MemberDimension::Ip.member_filter(NumberSide::Caller, IpColumnShape::LegacyInt, &[]);
         assert!(sql.is_empty());
         assert!(binds.is_empty());
     }

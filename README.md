@@ -78,12 +78,11 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     driver) does not matter — the app shifts the stored `calldate`
     values in Rust, and the SQL deliberately avoids timezone-dependent
     functions
-- **Quality — code composition** (`GET /quality`) — the page that answers
+- **Quality — SIP code composition** (`GET /quality`) — the page that answers
   *who is failing*, next to the dashboard's *how is the traffic*. The calls
-  are grouped by **member** — a phone number or a signalling IP, as two
-  separate dimensions (in a relayed deployment the signalling address is
-  often our own PBX, and the RTP address is a different host again) — and
-  the composition of the final SIP response codes is shown three ways:
+  are grouped by **member** — a signalling IP or a **sensor**, as two
+  separate dimensions (a probe has no "side", an address does) — and the
+  composition of the final SIP response codes is shown three ways:
   - **What changed** — the members that moved against the baseline, ranked
     by severity: the answer rate fell, the traffic collapsed, the traffic
     stopped, or new traffic is failing. The **state badge** (ok / degraded
@@ -93,11 +92,16 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     (15 / 30 / 60 minutes); every cell is a stacked bar of the code mix
     with the call count under it. The bar shows the *mix*, the number the
     *volume*
-  - **Composition** — the same mix as numbers, plus the answer rate and the
-    change against the baseline
+  - **Composition** — the same mix as a bar, the answer rate, the change
+    against the baseline and the **biggest failing pair**
   - A **drill-down** (`?member=…`) shows the exact codes and the
     termination reasons behind one member, and links to its calls in the
     list
+  - The composition is built from the **code *and* its reason** — 486
+    "Busy Here" and 486 "User busy" are different findings, so they are
+    different rows, different segments and different tooltips. The reasons
+    are also grouped on their own, so a "Busy Here" that comes from every
+    code stands out
   - The **answer rate** (2xx over every call) is the headline metric; a
     call with no recorded SIP response counts as not answered. Nothing is
     judged below a **volume floor** (20 calls), so one failed call never

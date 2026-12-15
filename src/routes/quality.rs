@@ -123,12 +123,28 @@ impl Health {
     }
 }
 
-/// The code classes of a member's calls.
+/// One (code, reason) pair — the unit the composition is built from.
+///
+/// The same SIP code means different things with different reasons:
+/// 486 "Busy Here" is a peer that is busy, 503 "No route to
+/// destination" is a routing problem, and the codes alone would not
+/// tell them apart. So the reason travels with the code everywhere on
+/// this page.
+#[derive(Debug, Clone)]
+struct Pair {
+    code: u16,
+    reason: String,
+    calls: i64,
+}
+
+/// The composition of a member's calls.
 ///
 /// A call with no recorded SIP response counts as a failure: it was
 /// not answered, whatever the sniffer managed to capture.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Mix {
+    /// The (code, reason) pairs.
+    pairs: Vec<Pair>,
     answered: i64,
     redirect: i64,
     client: i64,
@@ -137,14 +153,26 @@ struct Mix {
 }
 
 impl Mix {
-    /// Add the calls of one SIP response code.
-    fn add(&mut self, code: u16, calls: i64) {
+    /// Add the calls of one SIP response code and its reason.
+    fn add(&mut self, code: u16, reason: &str, calls: i64) {
         match code {
             100..=299 => self.answered += calls,
             300..=399 => self.redirect += calls,
             400..=499 => self.client += calls,
             500..=699 => self.server += calls,
             _ => self.none += calls,
+        }
+        match self
+            .pairs
+            .iter_mut()
+            .find(|p| p.code == code && p.reason == reason)
+        {
+            Some(p) => p.calls += calls,
+            None => self.pairs.push(Pair {
+                code,
+                reason: reason.to_string(),
+                calls,
+            }),
         }
     }
 
@@ -162,6 +190,84 @@ impl Mix {
             self.answered as f64 / t as f64
         }
     }
+
+    /// The biggest failing pair — the one that explains the failures.
+    fn worst_failure(&self) -> Option<&Pair> {
+        self.pairs
+            .iter()
+            .filter(|p| !(100..=299).contains(&p.code))
+            .max_by_key(|p| p.calls)
+    }
+}
+
+/// The class a SIP code belongs to — the order the colours run in.
+fn class_rank(code: u16) -> u8 {
+    match code {
+        100..=299 => 0,
+        300..=399 => 1,
+        400..=499 => 2,
+        500..=699 => 3,
+        _ => 4,
+    }
+}
+
+/// The colour of a SIP code class.
+fn class_color(code: u16) -> &'static str {
+    match code {
+        100..=299 => chart::SUCCESS,
+        300..=399 => chart::WARN,
+        400..=499 => chart::DANGER,
+        500..=699 => "#fb923c",
+        _ => chart::MUTED,
+    }
+}
+
+/// A code with its reason, as the page spells it.
+fn pair_label(code: u16, reason: &str) -> String {
+    let reason = reason.trim();
+    if code == 0 {
+        if reason.is_empty() {
+            "no response".to_string()
+        } else {
+            format!("no response · {reason}")
+        }
+    } else if reason.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code} {reason}")
+    }
+}
+
+/// The stacked bar of a code mix: one segment per (code, reason)
+/// pair, coloured by the class of the code.
+fn mix_segments(mix: &Mix) -> Vec<chart::MixSegment> {
+    let total = mix.total();
+    let mut pairs: Vec<&Pair> = mix.pairs.iter().collect();
+    // The colour blocks stay together — 2xx first, then 3xx, 4xx,
+    // 5xx/6xx and the calls with no response at all — and inside a
+    // class the biggest pair comes first.
+    pairs.sort_by(|a, b| {
+        class_rank(a.code)
+            .cmp(&class_rank(b.code))
+            .then(b.calls.cmp(&a.calls))
+    });
+    pairs
+        .into_iter()
+        .map(|p| chart::MixSegment {
+            color: class_color(p.code),
+            value: p.calls,
+            title: format!(
+                "{} — {} calls ({:.1}%)",
+                pair_label(p.code, &p.reason),
+                p.calls,
+                if total > 0 {
+                    p.calls as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                }
+            ),
+        })
+        .collect()
 }
 
 /// What happened to a member.
@@ -310,6 +416,7 @@ pub struct ChangeRow {
 /// One row of the composition table.
 #[derive(Debug, Clone)]
 pub struct MemberRow {
+    /// The display label — the sensor's name, or the address.
     pub member: String,
     pub state: &'static str,
     pub state_class: &'static str,
@@ -321,21 +428,25 @@ pub struct MemberRow {
     pub delta_class: &'static str,
     /// The share of the volume that changed.
     pub volume_text: String,
-    pub c2xx: i64,
-    pub c3xx: i64,
-    pub c4xx: i64,
-    pub c5xx: i64,
-    pub cnone: i64,
+    /// The composition bar — one segment per (code, reason) pair.
+    pub bar_html: String,
+    /// The biggest failing pair, as "486 Busy Here".
+    pub failure_label: String,
+    /// How many calls ended that way.
+    pub failure_calls: i64,
     /// False when the member has too few calls to be judged.
     pub judged: bool,
     pub drill_url: String,
     pub list_url: String,
 }
 
-/// One code of the drill-down.
+/// One (code, reason) pair of the drill-down.
 #[derive(Debug, Clone)]
 pub struct DrillCode {
+    /// The SIP response code.
     pub code: String,
+    /// The reason behind it — what the code actually meant.
+    pub reason: String,
     pub calls: i64,
     pub share: String,
     pub css: &'static str,
@@ -351,7 +462,10 @@ pub struct DrillReason {
 /// The drill-down of one member.
 #[derive(Debug, Clone)]
 pub struct Drill {
+    /// The display label of the member.
     pub member: String,
+    /// The key the URLs use.
+    pub key: String,
     pub codes: Vec<DrillCode>,
     pub reasons: Vec<DrillReason>,
     pub total: i64,
@@ -380,13 +494,15 @@ pub struct QualityTemplate {
     pub refresh_label: String,
     /// The auto-refresh interval, in seconds. Zero = no refresh.
     pub refresh_secs: u32,
-    pub dim_number_url: String,
     pub dim_ip_url: String,
+    pub dim_sensor_url: String,
     pub side_caller_url: String,
     pub side_callee_url: String,
-    /// True when the page is showing one dimension / side.
-    pub is_number: bool,
+    /// True when the page is showing one dimension.
     pub is_ip: bool,
+    pub is_sensor: bool,
+    /// False for the sensor dimension — a probe has no "side".
+    pub side_applies: bool,
     pub is_caller: bool,
     pub is_callee: bool,
     pub window_choices: Vec<Choice>,
@@ -435,8 +551,8 @@ pub async fn quality(
 
     // --- the controls.
     let dim = match params.first("dim").as_deref() {
-        Some("ip") => MemberDimension::Ip,
-        _ => MemberDimension::Number,
+        Some("sensor") => MemberDimension::Sensor,
+        _ => MemberDimension::Ip,
     };
     let side = match params.first("side").as_deref() {
         Some("callee") => NumberSide::Callee,
@@ -588,6 +704,18 @@ pub async fn quality(
     let cells = or_empty(comp_r, "code composition", &mut query_error);
     let base_totals = or_empty(base_tot_r, "baseline composition", &mut query_error);
 
+    // --- the sensor names, so a probe is never a bare number.
+    let sensor_names = crate::sensors::name_map(&state.pool, &state.sensor_schema).await;
+    let label_of = |key: &str| -> String {
+        match dim {
+            MemberDimension::Ip => key.to_string(),
+            MemberDimension::Sensor => match key.parse::<u16>() {
+                Ok(id) => crate::sensors::display(id, &sensor_names),
+                Err(_) => key.to_string(),
+            },
+        }
+    };
+
     // --- the drill-down, when a member is open.
     let drill = match &selected {
         Some(member) => {
@@ -608,7 +736,7 @@ pub async fn quality(
             )
             .await;
             let rows = or_empty(r, "member breakdown", &mut query_error);
-            Some(build_drill(member, &rows))
+            Some(build_drill(member, &label_of(member), &rows))
         }
         None => None,
     };
@@ -623,8 +751,8 @@ pub async fn quality(
         let e = by_member
             .entry(c.member.clone())
             .or_insert_with(|| MemberStat::new(c.member.clone()));
-        e.current.add(c.code, c.calls);
-        e.buckets.entry(c.at).or_default().add(c.code, c.calls);
+        e.current.add(c.code, &c.reason, c.calls);
+        e.buckets.entry(c.at).or_default().add(c.code, &c.reason, c.calls);
     }
     for m in &members {
         by_member
@@ -633,7 +761,7 @@ pub async fn quality(
     }
     for t in &base_totals {
         if let Some(e) = by_member.get_mut(&t.member) {
-            e.baseline.add(t.code, t.calls);
+            e.baseline.add(t.code, "", t.calls);
         }
     }
     buckets.sort();
@@ -754,8 +882,10 @@ pub async fn quality(
             "no traffic".to_string()
         };
 
+        // The biggest failing pair — the code *and* what it meant.
+        let failure = s.current.worst_failure();
         rows.push(MemberRow {
-            member: s.member.clone(),
+            member: label_of(&s.member),
             state: state.label(),
             state_class: state.css(),
             calls,
@@ -763,11 +893,12 @@ pub async fn quality(
             delta_text,
             delta_class,
             volume_text,
-            c2xx: s.current.answered,
-            c3xx: s.current.redirect,
-            c4xx: s.current.client,
-            c5xx: s.current.server,
-            cnone: s.current.none,
+            bar_html: chart::mix_bar(&mix_segments(&s.current), s.current.total()),
+            failure_label: match failure {
+                Some(p) => pair_label(p.code, &p.reason),
+                None => "—".to_string(),
+            },
+            failure_calls: failure.map(|p| p.calls).unwrap_or(0),
             judged,
             drill_url: link("member", &s.member),
             list_url: list_for(Some(&s.member)),
@@ -811,7 +942,7 @@ pub async fn quality(
                 ),
             };
             ChangeRow {
-                member: s.member.clone(),
+                member: label_of(&s.member),
                 state: state.label(),
                 state_class: state.css(),
                 calls,
@@ -844,7 +975,7 @@ pub async fn quality(
     };
 
     // --- the composition matrix.
-    let row_labels: Vec<String> = stats.iter().map(|s| s.member.clone()).collect();
+    let row_labels: Vec<String> = stats.iter().map(|s| label_of(&s.member)).collect();
     let mut grid: Vec<Vec<Option<MixCell>>> = Vec::with_capacity(stats.len());
     for s in &stats {
         let mut line: Vec<Option<MixCell>> = Vec::with_capacity(buckets.len());
@@ -857,28 +988,12 @@ pub async fn quality(
                 }
             };
             let total = mix.total();
-            let mut segments: Vec<(&'static str, i64)> = Vec::new();
-            if mix.answered > 0 {
-                segments.push((chart::SUCCESS, mix.answered));
-            }
-            if mix.redirect > 0 {
-                segments.push((chart::WARN, mix.redirect));
-            }
-            if mix.client > 0 {
-                segments.push((chart::DANGER, mix.client));
-            }
-            if mix.server > 0 {
-                segments.push(("#fb923c", mix.server));
-            }
-            if mix.none > 0 {
-                segments.push((chart::MUTED, mix.none));
-            }
             line.push(Some(MixCell {
-                segments,
+                segments: mix_segments(mix),
                 value: chart::fmt_compact(total),
                 title: format!(
                     "{} — {} — {} calls — {}",
-                    s.member,
+                    label_of(&s.member),
                     b.format("%Y-%m-%d %H:%M"),
                     total,
                     mix_breakdown(mix)
@@ -934,7 +1049,7 @@ pub async fn quality(
     );
 
     let drill = drill.map(|mut d| {
-        d.list_url = list_for(Some(&d.member));
+        d.list_url = list_for(Some(&d.key));
         d.close_url = format!(
             "{base}/quality{}",
             params.with_all_except(&["member"], &[])
@@ -971,12 +1086,13 @@ pub async fn quality(
             format!("every {refresh}s")
         },
         refresh_secs: refresh,
-        dim_number_url: link("dim", "number"),
         dim_ip_url: link("dim", "ip"),
+        dim_sensor_url: link("dim", "sensor"),
         side_caller_url: link("side", "caller"),
         side_callee_url: link("side", "callee"),
-        is_number: dim == MemberDimension::Number,
         is_ip: dim == MemberDimension::Ip,
+        is_sensor: dim == MemberDimension::Sensor,
+        side_applies: dim == MemberDimension::Ip,
         is_caller: side == NumberSide::Caller,
         is_callee: side == NumberSide::Callee,
         window_choices,
@@ -1018,10 +1134,10 @@ pub async fn quality(
 /// The CDR-list filter that selects the calls of one member.
 fn list_filter_key(dim: MemberDimension, side: NumberSide) -> &'static str {
     match (dim, side) {
-        (MemberDimension::Number, NumberSide::Caller) => "caller",
-        (MemberDimension::Number, NumberSide::Callee) => "called",
         (MemberDimension::Ip, NumberSide::Caller) => "src_ip",
         (MemberDimension::Ip, NumberSide::Callee) => "dst_ip",
+        // A probe is on both sides of the call.
+        (MemberDimension::Sensor, _) => "id_sensor",
     }
 }
 
@@ -1053,22 +1169,18 @@ fn window_label(mins: u32) -> String {
 }
 
 /// The code mix of a bucket, as text for the tooltip.
+///
+/// Every entry is a (code, reason) pair — the code alone does not say
+/// what happened.
 fn mix_breakdown(mix: &Mix) -> String {
+    let mut pairs: Vec<&Pair> = mix.pairs.iter().collect();
+    pairs.sort_by(|a, b| b.calls.cmp(&a.calls));
     let mut parts: Vec<String> = Vec::new();
-    if mix.answered > 0 {
-        parts.push(format!("2xx: {}", mix.answered));
+    for p in pairs.iter().take(6) {
+        parts.push(format!("{}: {}", pair_label(p.code, &p.reason), p.calls));
     }
-    if mix.redirect > 0 {
-        parts.push(format!("3xx: {}", mix.redirect));
-    }
-    if mix.client > 0 {
-        parts.push(format!("4xx: {}", mix.client));
-    }
-    if mix.server > 0 {
-        parts.push(format!("5xx/6xx: {}", mix.server));
-    }
-    if mix.none > 0 {
-        parts.push(format!("no response: {}", mix.none));
+    if pairs.len() > 6 {
+        parts.push(format!("… {} more", pairs.len() - 6));
     }
     if parts.is_empty() {
         "no calls".to_string()
@@ -1078,41 +1190,51 @@ fn mix_breakdown(mix: &Mix) -> String {
 }
 
 /// Build the drill-down of one member from its code rows.
-fn build_drill(member: &str, rows: &[stats::MemberCodeRow]) -> Drill {
-    let mut by_code: Vec<(u16, i64)> = Vec::new();
+///
+/// The unit is the (code, reason) pair: the same code with a
+/// different reason is a different story, so the two are never
+/// merged into one row.
+fn build_drill(member: &str, label: &str, rows: &[stats::MemberCodeRow]) -> Drill {
+    let total: i64 = rows.iter().map(|r| r.calls).sum();
+    let codes: Vec<DrillCode> = rows
+        .iter()
+        .map(|r| DrillCode {
+            code: if r.code == 0 {
+                "—".to_string()
+            } else {
+                r.code.to_string()
+            },
+            reason: if !r.reason.trim().is_empty() {
+                r.reason.clone()
+            } else if r.code == 0 {
+                "no response recorded".to_string()
+            } else {
+                "no reason recorded".to_string()
+            },
+            calls: r.calls,
+            share: share_of(r.calls, total),
+            css: code_class(r.code),
+        })
+        .collect();
+
+    // The reasons on their own: one reason can come from several
+    // codes, and "Busy Here" across the board is a different finding
+    // from "Busy Here on 480".
     let mut by_reason: Vec<(String, i64)> = Vec::new();
     for r in rows {
-        match by_code.iter_mut().find(|(k, _)| *k == r.code) {
-            Some((_, n)) => *n += r.calls,
-            None => by_code.push((r.code, r.calls)),
-        }
-        let reason = if r.reason.trim().is_empty() {
-            "no reason recorded".to_string()
-        } else {
+        let reason = if !r.reason.trim().is_empty() {
             r.reason.clone()
+        } else if r.code == 0 {
+            "no response recorded".to_string()
+        } else {
+            "no reason recorded".to_string()
         };
         match by_reason.iter_mut().find(|(k, _)| *k == reason) {
             Some((_, n)) => *n += r.calls,
             None => by_reason.push((reason, r.calls)),
         }
     }
-    by_code.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     by_reason.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-
-    let total: i64 = by_code.iter().map(|(_, n)| *n).sum();
-    let codes: Vec<DrillCode> = by_code
-        .iter()
-        .map(|(code, calls)| DrillCode {
-            code: if *code == 0 {
-                "no response".to_string()
-            } else {
-                code.to_string()
-            },
-            calls: *calls,
-            share: share_of(*calls, total),
-            css: code_class(*code),
-        })
-        .collect();
     let reasons: Vec<DrillReason> = by_reason
         .iter()
         .take(10)
@@ -1123,7 +1245,8 @@ fn build_drill(member: &str, rows: &[stats::MemberCodeRow]) -> Drill {
         .collect();
 
     Drill {
-        member: member.to_string(),
+        member: label.to_string(),
+        key: member.to_string(),
         codes,
         reasons,
         total,
@@ -1294,9 +1417,12 @@ mod quality_tests {
         assert_eq!(window_label(1440), "24 h");
     }
 
-    /// The drill-down groups the codes and the reasons of one member.
+    /// The drill-down lists the (code, reason) pairs of one member.
+    ///
+    /// The same code with a different reason is a different row: 486
+    /// "Busy Here" and 486 "User busy" are not the same finding.
     #[test]
-    fn the_drill_down_groups_the_codes_and_reasons() {
+    fn the_drill_down_keeps_the_code_and_the_reason_together() {
         let rows = vec![
             stats::MemberCodeRow {
                 code: 200,
@@ -1314,17 +1440,52 @@ mod quality_tests {
                 calls: 1,
             },
         ];
-        let drill = build_drill("+15551234567", &rows);
+        let drill = build_drill("10.20.1.14", "10.20.1.14", &rows);
         assert_eq!(drill.total, 15);
-        // The codes are merged and sorted by volume.
-        assert_eq!(drill.codes.len(), 2);
+        // The pairs are listed as they came, biggest first.
+        assert_eq!(drill.codes.len(), 3);
         assert_eq!(drill.codes[0].code, "200");
+        assert_eq!(drill.codes[0].reason, "Normal clearing");
         assert_eq!(drill.codes[0].calls, 10);
         assert_eq!(drill.codes[0].share, "66.7%");
+        // The two 486s are separate rows, each with its own reason.
         assert_eq!(drill.codes[1].code, "486");
-        assert_eq!(drill.codes[1].calls, 5);
-        // The reasons are listed too.
+        assert_eq!(drill.codes[1].reason, "Busy Here");
+        assert_eq!(drill.codes[2].reason, "User busy");
+        // The reasons are aggregated on their own as well.
         assert_eq!(drill.reasons.len(), 3);
+    }
+
+    /// The composition is built from the (code, reason) pairs, not
+    /// from the code alone — so two different meanings of 486 are two
+    /// different segments.
+    #[test]
+    fn the_composition_is_built_from_code_and_reason() {
+        let mut m = Mix::default();
+        m.add(486, "Busy Here", 4);
+        m.add(486, "User busy", 1);
+        m.add(200, "Normal clearing", 10);
+        let segs = mix_segments(&m);
+        assert_eq!(segs.len(), 3, "the two 486s are separate segments");
+        // The 2xx comes first, so the colour blocks stay together.
+        assert_eq!(segs[0].color, chart::SUCCESS);
+        assert!(segs[0].title.contains("200 Normal clearing"));
+        // The failures carry their reason.
+        assert!(segs[1].title.contains("486 Busy Here"));
+        assert!(segs[2].title.contains("486 User busy"));
+        // The biggest failing pair is the one that explains it.
+        let worst = m.worst_failure().expect("a failure");
+        assert_eq!(worst.code, 486);
+        assert_eq!(worst.reason, "Busy Here");
+        assert_eq!(worst.calls, 4);
+    }
+
+    /// A pair with no reason recorded still says what it is.
+    #[test]
+    fn a_pair_without_a_reason_still_reads() {
+        assert_eq!(pair_label(200, ""), "200");
+        assert_eq!(pair_label(0, ""), "no response");
+        assert_eq!(pair_label(486, " Busy Here "), "486 Busy Here");
     }
 
     /// Write the rendered page to a file, so the layout can be looked
@@ -1341,29 +1502,61 @@ mod quality_tests {
         std::fs::write(&path, html).expect("the preview must be written");
     }
 
+    /// The segments of one fake bucket: `answered` calls that went
+    /// through and `failed` calls that did not, split over the two
+    /// reasons that show up most.
+    fn preview_segments(answered: i64, failed: i64) -> Vec<chart::MixSegment> {
+        let total = (answered + failed).max(1);
+        let pct = |v: i64| v as f64 * 100.0 / total as f64;
+        let mut out = Vec::new();
+        if answered > 0 {
+            out.push(chart::MixSegment {
+                color: chart::SUCCESS,
+                value: answered,
+                title: format!("200 Normal clearing — {answered} calls ({:.1}%)", pct(answered)),
+            });
+        }
+        if failed > 0 {
+            let busy = failed / 2;
+            let gone = failed - busy;
+            out.push(chart::MixSegment {
+                color: chart::DANGER,
+                value: busy,
+                title: format!("486 Busy Here — {busy} calls ({:.1}%)", pct(busy)),
+            });
+            out.push(chart::MixSegment {
+                color: "#fb923c",
+                value: gone,
+                title: format!("503 Service Unavailable — {gone} calls ({:.1}%)", pct(gone)),
+            });
+        }
+        out
+    }
+
     /// A realistic scenario, rendered into a file the operator (or
-    /// the author) can open in a browser: eight buckets, one member
-    /// that flips to 486/503 halfway through, one that stopped and
-    /// one that is new.
+    /// the author) can open in a browser: eight buckets of signalling
+    /// IPs, one of them flipping to 486/503 halfway through the
+    /// window, one that stopped and one that is new.
     fn preview_html() -> String {
-        // name, calls now, answer rate now, answer rate before
+        // key, calls now, answer rate now, answer rate before
         let mut members = vec![
-            ("+15551234567", 2400i64, 92.0f64, 92.0f64),
-            ("+15559876543", 1180, 97.0, 97.6),
-            ("sipgw.example.net", 980, 99.0, 98.6),
-            ("+442071838750", 640, 41.0, 89.0),
-            ("+79001234567", 310, 88.0, 91.2),
-            ("+15550001111", 120, 100.0, 100.0),
-            ("+34600123456", 96, 64.0, 73.8),
-            ("+4915112345678", 41, 71.0, 68.6),
-            ("+18005551212", 54, 0.0, 100.0),
+            ("10.20.1.14", 2400i64, 92.0f64, 92.0f64),
+            ("10.20.1.22", 1180, 97.0, 97.6),
+            ("10.20.4.7", 980, 99.0, 98.6),
+            ("10.30.2.9", 640, 41.0, 89.0),
+            ("10.30.5.1", 310, 88.0, 91.2),
+            ("10.44.0.3", 120, 100.0, 100.0),
+            ("10.44.7.2", 96, 64.0, 73.8),
+            ("10.60.0.8", 41, 71.0, 68.6),
+            ("10.61.3.4", 54, 0.0, 100.0),
         ];
         // The handler orders the rows by answer rate, worst first.
         members.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
         // The member that breaks halfway through the window.
-        const BROKEN: usize = 0;
+        let broken = members.iter().position(|m| m.0 == "10.30.2.9").unwrap();
 
-        let first = NaiveDateTime::parse_from_str("2026-12-15 16:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let first =
+            NaiveDateTime::parse_from_str("2026-12-15 16:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
         let buckets: Vec<NaiveDateTime> =
             (0..8).map(|i| first + Duration::minutes(i * 15)).collect();
 
@@ -1377,9 +1570,6 @@ mod quality_tests {
             let delta = rate - before;
             let answered = (total as f64 * rate / 100.0) as i64;
             let failed = total - answered;
-            let c4 = (failed as f64 * 0.62) as i64;
-            let c5 = (failed as f64 * 0.28) as i64;
-            let c3 = (failed as f64 * 0.10) as i64;
             let state = if *rate < 50.0 {
                 Health::Failing
             } else if *rate < 90.0 {
@@ -1391,36 +1581,36 @@ mod quality_tests {
             for (b, bucket) in buckets.iter().enumerate() {
                 // The incident: one member starts failing halfway
                 // through the window.
-                let broken = i == BROKEN && b >= 4;
-                let t = (total / 8) as i64 * if broken { 1 } else { 1 };
-                let a = (t as f64 * if broken { 0.15 } else { rate / 100.0 }) as i64;
+                let is_broken = i == broken && b >= 4;
+                let t = total / 8;
+                let a = (t as f64 * if is_broken { 0.15 } else { rate / 100.0 }) as i64;
                 let f = t - a;
                 if t == 0 {
                     line.push(None);
                     continue;
                 }
-                let mut segments: Vec<(&'static str, i64)> = Vec::new();
-                segments.push((chart::SUCCESS, a));
-                if f > 0 {
-                    segments.push((chart::DANGER, (f as f64 * 0.6) as i64));
-                    segments.push(("#fb923c", f - (f as f64 * 0.6) as i64));
-                }
                 line.push(Some(MixCell {
-                    segments,
+                    segments: preview_segments(a, f),
                     value: chart::fmt_compact(t),
                     title: format!(
-                        "{} — {} — {} calls — 2xx: {}, 4xx: {}",
+                        "{} — {} — {} calls — 200: {}, 486: {}, 503: {}",
                         member,
                         bucket.format("%Y-%m-%d %H:%M"),
                         t,
                         a,
-                        f
+                        f / 2,
+                        f - f / 2
                     ),
                 }));
             }
             grid.push(line);
             labels.push((*member).to_string());
 
+            let failure_label = if failed > 0 {
+                format!("486 Busy Here")
+            } else {
+                "—".to_string()
+            };
             rows.push(MemberRow {
                 member: (*member).to_string(),
                 state: state.label(),
@@ -1436,14 +1626,15 @@ mod quality_tests {
                     "muted"
                 },
                 volume_text: format!("volume {:+.0}%", delta / 3.0),
-                c2xx: answered,
-                c3xx: c3,
-                c4xx: c4,
-                c5xx: c5,
-                cnone: 0,
+                bar_html: chart::mix_bar(
+                    &preview_segments(answered, failed),
+                    total,
+                ),
+                failure_label,
+                failure_calls: failed / 2,
                 judged: total >= MIN_CALLS,
-                drill_url: format!("/quality?member={}", member.replace('+', "%2B")),
-                list_url: format!("/?caller={}", member.replace('+', "%2B")),
+                drill_url: format!("/quality?member={member}"),
+                list_url: format!("/?src_ip={member}"),
             });
 
             if delta <= -5.0 {
@@ -1457,7 +1648,7 @@ mod quality_tests {
                         delta
                     ),
                     note_class: if delta <= -15.0 { "danger" } else { "warn" },
-                    drill_url: format!("/quality?member={}", member.replace('+', "%2B")),
+                    drill_url: format!("/quality?member={member}"),
                 });
             }
         }
@@ -1477,49 +1668,53 @@ mod quality_tests {
             ("#fb923c", "5xx/6xx server error"),
             (chart::MUTED, "no response"),
         ];
-        let matrix_html = chart::composition_matrix(
-            "",
-            &labels,
-            &cols,
-            &grid,
-            &legend,
-        );
+        let matrix_html = chart::composition_matrix("", &labels, &cols, &grid, &legend);
 
         let drill = Drill {
-            member: "+442071838750".to_string(),
+            member: "10.30.2.9".to_string(),
+            key: "10.30.2.9".to_string(),
             codes: vec![
                 DrillCode {
                     code: "200".to_string(),
-                    calls: 266,
-                    share: "41.6%".to_string(),
+                    reason: "Normal clearing".to_string(),
+                    calls: 262,
+                    share: "41.0%".to_string(),
                     css: "success",
                 },
                 DrillCode {
                     code: "486".to_string(),
+                    reason: "Busy Here".to_string(),
                     calls: 198,
                     share: "30.9%".to_string(),
                     css: "danger",
                 },
                 DrillCode {
                     code: "503".to_string(),
+                    reason: "Service Unavailable".to_string(),
                     calls: 121,
                     share: "18.9%".to_string(),
                     css: "danger",
                 },
                 DrillCode {
-                    code: "404".to_string(),
+                    code: "480".to_string(),
+                    reason: "Temporarily Unavailable".to_string(),
                     calls: 40,
                     share: "6.2%".to_string(),
                     css: "danger",
                 },
                 DrillCode {
                     code: "603".to_string(),
+                    reason: "Decline".to_string(),
                     calls: 15,
                     share: "2.3%".to_string(),
                     css: "danger",
                 },
             ],
             reasons: vec![
+                DrillReason {
+                    reason: "Normal clearing".to_string(),
+                    calls: 262,
+                },
                 DrillReason {
                     reason: "Busy Here".to_string(),
                     calls: 198,
@@ -1529,16 +1724,12 @@ mod quality_tests {
                     calls: 121,
                 },
                 DrillReason {
-                    reason: "No Answer".to_string(),
+                    reason: "Temporarily Unavailable".to_string(),
                     calls: 40,
-                },
-                DrillReason {
-                    reason: "Normal clearing".to_string(),
-                    calls: 266,
                 },
             ],
             total: 640,
-            list_url: "/?caller=%2B442071838750".to_string(),
+            list_url: "/?src_ip=10.30.2.9".to_string(),
             close_url: "/quality".to_string(),
         };
 
@@ -1549,12 +1740,14 @@ mod quality_tests {
             base_path: "rusto-voip-mon".to_string(),
             scope: "2026-12-15 16:30 → 17:30 · 5,821 calls on this page".to_string(),
             generated_at: "17:31:04".to_string(),
+            dimension_label: "signalling IP".to_string(),
+            side_label: "caller".to_string(),
             changes,
             changes_note: "3 member(s) moved. Ranked by severity — the volume floor is 20 \
 calls, so a member below it is not judged on its answer rate."
                 .to_string(),
             matrix_html,
-            matrix_note: "one row per phone number · the bar is the mix of the codes, the \
+            matrix_note: "one row per signalling IP · the bar is the mix of the codes, the \
 number is the volume"
                 .to_string(),
             members_label: "9 member(s) shown — the busiest carries 2,400 calls".to_string(),
@@ -1590,18 +1783,6 @@ number is the volume"
         .expect("the quality template must render")
     }
 
-    /// The page must render — a template error is a 500 for the
-    /// operator, and the page is the whole point of it.
-    #[test]
-    fn the_quality_template_renders() {
-        let html = tmpl().render().expect("the quality template must render");
-        assert!(html.contains("Code composition over time"), "got: {html}");
-        assert!(html.contains("+15551234567"), "got: {html}");
-        assert!(html.contains("What changed"), "got: {html}");
-        assert!(html.contains("times in"), "got: {html}");
-        assert!(html.contains("UTC+03:00"), "got: {html}");
-    }
-
     /// A template with the shapes the handler builds.
     fn tmpl() -> QualityTemplate {
         QualityTemplate {
@@ -1613,23 +1794,24 @@ number is the volume"
                 true,
                 true,
             )),
-            scope: "2026-12-15 02:30 → 03:30 · 1,204 calls".to_string(),
+            scope: "2026-12-15 02:30 → 03:30 · 1,204 calls on this page".to_string(),
             tz_label: "UTC+03:00".to_string(),
             tz_options_html: "<option value=\"10800\">Moscow</option>".to_string(),
             generated_at: "03:30:12".to_string(),
-            dimension_label: "phone number".to_string(),
+            dimension_label: "signalling IP".to_string(),
             side_label: "caller".to_string(),
             window_label: "1 h".to_string(),
             bucket_label: "15 min".to_string(),
             baseline_label: "the previous 1 h".to_string(),
             refresh_label: "every 30s".to_string(),
             refresh_secs: 30,
-            dim_number_url: "/quality?dim=number".to_string(),
             dim_ip_url: "/quality?dim=ip".to_string(),
+            dim_sensor_url: "/quality?dim=sensor".to_string(),
             side_caller_url: "/quality?side=caller".to_string(),
             side_callee_url: "/quality?side=callee".to_string(),
-            is_number: true,
-            is_ip: false,
+            is_ip: true,
+            is_sensor: false,
+            side_applies: true,
             is_caller: true,
             is_callee: false,
             window_choices: vec![Choice {
@@ -1653,54 +1835,76 @@ number is the volume"
                 active: true,
             }],
             changes: vec![ChangeRow {
-                member: "+15551234567".to_string(),
+                member: "10.30.2.9".to_string(),
                 state: "failing",
                 state_class: "danger",
-                calls: 41,
-                note: "answer rate -18.4 pp (92% → 22%)".to_string(),
+                calls: 640,
+                note: "answer rate -48.0 pp (89% → 41%)".to_string(),
                 note_class: "warn",
-                drill_url: "/quality?member=%2B15551234567".to_string(),
+                drill_url: "/quality?member=10.30.2.9".to_string(),
             }],
-            changes_note: "1 member(s) moved.".to_string(),
+            changes_note: "3 member(s) moved.".to_string(),
             matrix_html: chart::composition_matrix(
-                "Code composition over time",
-                &["+15551234567".to_string()],
+                "",
+                &["10.30.2.9".to_string()],
                 &[chart::HeatColumn {
                     label: "03:15".to_string(),
                     day: String::new(),
                     title: "2026-12-15 03:15".to_string(),
                 }],
                 &[vec![Some(MixCell {
-                    segments: vec![(chart::SUCCESS, 8), (chart::DANGER, 2)],
+                    segments: vec![chart::MixSegment {
+                        color: chart::SUCCESS,
+                        value: 8,
+                        title: "200 Normal clearing — 8 calls (80.0%)".to_string(),
+                    }],
                     value: "10".to_string(),
-                    title: "probe -- 2xx: 8, 4xx: 2".to_string(),
+                    title: "10.30.2.9 — 200: 8".to_string(),
                 })]],
                 &[(chart::SUCCESS, "2xx answered")],
             ),
-            matrix_note: "one row per phone number".to_string(),
-            members_label: "1 member(s) shown — the busiest carries 1,204 calls".to_string(),
+            matrix_note: "one row per signalling IP".to_string(),
+            members_label: "1 member(s) shown — the busiest carries 640 calls".to_string(),
             rows: vec![MemberRow {
-                member: "+15551234567".to_string(),
+                member: "10.30.2.9".to_string(),
                 state: "failing",
                 state_class: "danger",
-                calls: 41,
-                answer_pct: "22.0%".to_string(),
-                delta_text: "-18.4 pp".to_string(),
+                calls: 640,
+                answer_pct: "41.0%".to_string(),
+                delta_text: "-48.0 pp".to_string(),
                 delta_class: "danger",
-                volume_text: "volume -12%".to_string(),
-                c2xx: 9,
-                c3xx: 0,
-                c4xx: 30,
-                c5xx: 0,
-                cnone: 2,
+                volume_text: "volume -16%".to_string(),
+                bar_html: chart::mix_bar(
+                    &[chart::MixSegment {
+                        color: chart::SUCCESS,
+                        value: 262,
+                        title: "200 Normal clearing — 262 calls (41.0%)".to_string(),
+                    }],
+                    640,
+                ),
+                failure_label: "486 Busy Here".to_string(),
+                failure_calls: 198,
                 judged: true,
-                drill_url: "/quality?member=%2B15551234567".to_string(),
-                list_url: "/?caller=%2B15551234567".to_string(),
+                drill_url: "/quality?member=10.30.2.9".to_string(),
+                list_url: "/?src_ip=10.30.2.9".to_string(),
             }],
             drill: None,
             query_error: None,
             list_url: "/".to_string(),
             dashboard_url: "/dashboard".to_string(),
         }
+    }
+
+    /// The page must render — a template error is a 500 for the
+    /// operator, and the page is the whole point of it.
+    #[test]
+    fn the_quality_template_renders() {
+        let html = tmpl().render().expect("the quality template must render");
+        assert!(html.contains("10.30.2.9"), "got: {html}");
+        assert!(html.contains("What changed"), "got: {html}");
+        assert!(html.contains("times in"), "got: {html}");
+        assert!(html.contains("UTC+03:00"), "got: {html}");
+        // The composition is built from the code *and* its reason.
+        assert!(html.contains("486 Busy Here"), "got: {html}");
     }
 }

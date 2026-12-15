@@ -693,17 +693,52 @@ fn heatmap_style() -> &'static str {
 }
 
 
+/// One segment of a composition bar: one (code, reason) pair.
+///
+/// The segments carry their own tooltip, because a bare colour does
+/// not say what happened — the same code means different things with
+/// different reasons.
+#[derive(Debug, Clone)]
+pub struct MixSegment {
+    /// The fill colour — the class of the SIP code.
+    pub color: &'static str,
+    /// The number of calls in the segment.
+    pub value: i64,
+    /// The hover tooltip: the code, the reason and the count.
+    pub title: String,
+}
+
 /// One cell of the composition matrix: the code mix of one member in
 /// one time bucket.
 #[derive(Debug, Clone)]
 pub struct MixCell {
-    /// The segments of the stacked bar, in draw order: the colour and
-    /// the number of calls.
-    pub segments: Vec<(&'static str, i64)>,
+    /// The segments of the stacked bar, in draw order.
+    pub segments: Vec<MixSegment>,
     /// The total number of calls in the cell.
     pub value: String,
-    /// The hover tooltip -- the breakdown, in full.
+    /// The hover tooltip — the breakdown, in full.
     pub title: String,
+}
+
+/// The markup of a stacked bar of a code mix.
+///
+/// The bar is a flex row of segments: one per (code, reason) pair,
+/// each as wide as its share of the total, each with its own tooltip.
+pub fn mix_bar(segments: &[MixSegment], total: i64) -> String {
+    let mut out = String::from("<span class=\"mx-bar\">");
+    for seg in segments {
+        if seg.value <= 0 || total <= 0 {
+            continue;
+        }
+        let pct = seg.value as f64 * 100.0 / total as f64;
+        out.push_str(&format!(
+            "<i style=\"background:{};width:{pct:.2}%\" title=\"{}\"></i>",
+            seg.color,
+            esc(&seg.title)
+        ));
+    }
+    out.push_str("</span>");
+    out
 }
 
 /// The composition matrix: one row per member, one column per time
@@ -711,7 +746,7 @@ pub struct MixCell {
 ///
 /// A table, like the heatmap, because a grid this wide has to scroll:
 /// the time header and the member-name column stick while the buckets
-/// scroll under them. Pure CSS -- the page still needs no JavaScript.
+/// scroll under them. Pure CSS — the page still needs no JavaScript.
 ///
 /// The bar shows the *mix* (the shares of each code class), not the
 /// volume: a member whose traffic halved and still fails everything
@@ -788,18 +823,8 @@ pub fn composition_matrix(
         for j in 0..cols.len() {
             match row_cells.and_then(|r| r.get(j)).and_then(|c| c.as_ref()) {
                 Some(c) => {
-                    let total: i64 = c.segments.iter().map(|(_, v)| *v).sum();
-                    let mut bar = String::from("<span class=\"mx-bar\">");
-                    for (color, value) in &c.segments {
-                        if *value <= 0 || total <= 0 {
-                            continue;
-                        }
-                        let pct = *value as f64 * 100.0 / total as f64;
-                        bar.push_str(&format!(
-                            "<i style=\"background:{color};width:{pct:.2}%\"></i>"
-                        ));
-                    }
-                    bar.push_str("</span>");
+                    let total: i64 = c.segments.iter().map(|s| s.value).sum();
+                    let bar = mix_bar(&c.segments, total);
                     out.push_str(&format!(
                         "<td title=\"{}\">{bar}<span class=\"mx-num\">{}</span></td>",
                         esc(&c.title),
@@ -1177,9 +1202,20 @@ mod tests {
             },
         ];
         let cell = MixCell {
-            segments: vec![(SUCCESS, 8), (DANGER, 2)],
+            segments: vec![
+                MixSegment {
+                    color: SUCCESS,
+                    value: 8,
+                    title: "200 — Normal clearing — 8 calls (80.0%)".into(),
+                },
+                MixSegment {
+                    color: DANGER,
+                    value: 2,
+                    title: "486 — Busy Here — 2 calls (20.0%)".into(),
+                },
+            ],
             value: "10".into(),
-            title: "probe-north -- 2xx: 8, 4xx: 2".into(),
+            title: "probe — 200: 8, 486 Busy Here: 2".into(),
         };
         let cells = vec![vec![Some(cell), None]];
         let html = composition_matrix(
@@ -1196,8 +1232,10 @@ mod tests {
         // The bar segments carry their share of the cell.
         assert!(html.contains("width:80.00%"), "got: {html}");
         assert!(html.contains("width:20.00%"), "got: {html}");
-        // The tooltip carries the breakdown.
-        assert!(html.contains("2xx: 8, 4xx: 2"), "got: {html}");
+        // The tooltip carries the breakdown, and every segment says
+        // what it means on its own.
+        assert!(html.contains("200: 8, 486 Busy Here: 2"), "got: {html}");
+        assert!(html.contains("486 — Busy Here"), "got: {html}");
         // The empty bucket still gets a cell.
         assert!(html.contains("mx-empty"), "got: {html}");
         // The legend rides along.
