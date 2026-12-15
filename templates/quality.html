@@ -1,0 +1,416 @@
+{% extends "base.html" %}
+{% block title %}Quality · rusto-voip-mon{% endblock %}
+{% block topbar_tools %}
+{# The timezone picker, shared with the CDR list and the dashboard: the
+   buckets on this page are in the operator's zone, so the page has to
+   say which zone that is — and offer a way to change it. #}
+{% include "_tz_picker.html" %}
+{% endblock %}
+{% block head %}
+{# The page carries its own stylesheet. The CSS is served from disk
+   while the HTML comes from the binary, so a stale style.css must not
+   be able to break the layout. #}
+<style>
+  .qual {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .qual-title {
+    margin: 0;
+  }
+  .qual-scope {
+    margin: 4px 0 0;
+    font-size: 0.85rem;
+  }
+  .qual-scope strong {
+    color: var(--fg, #e6e9ef);
+    font-weight: 600;
+  }
+  .qual-card {
+    background: var(--bg-elev, #1a1f2b);
+    border: 1px solid var(--border, #2a3142);
+    border-radius: 8px;
+    padding: 12px 16px 14px;
+  }
+  .qual-card h2 {
+    margin: 0 0 4px;
+    font-size: 0.95rem;
+  }
+  .qual-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 8px;
+    font-size: 0.85rem;
+  }
+  .qual-controls span.muted {
+    white-space: nowrap;
+  }
+  .qual-controls a {
+    border: 1px solid var(--border, #2a3142);
+    border-radius: 999px;
+    padding: 1px 10px;
+    text-decoration: none;
+    color: var(--fg, #e6e9ef);
+    white-space: nowrap;
+  }
+  .qual-controls a.on {
+    background: var(--accent, #4a9eff);
+    border-color: var(--accent, #4a9eff);
+    color: #0b0e14;
+    font-weight: 600;
+  }
+  .qual-sep {
+    width: 1px;
+    align-self: stretch;
+    background: var(--border, #2a3142);
+    margin: 0 4px;
+  }
+  table.qual-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6px 0 2px;
+  }
+  table.qual-table th,
+  table.qual-table td {
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border, #2a3142);
+    text-align: left;
+    font-size: 0.85rem;
+  }
+  table.qual-table th {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--fg-muted, #8a93a6);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  table.qual-table th.num,
+  table.qual-table td.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  table.qual-table td.mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--fg, #e6e9ef);
+    word-break: break-all;
+  }
+  table.qual-table tr.unjudged td {
+    color: var(--fg-muted, #8a93a6);
+  }
+  table.qual-table tr:hover td {
+    background: var(--bg-elev-2, #232938);
+  }
+  .pill.ok {
+    color: var(--success, #4ade80);
+    border-color: var(--success, #4ade80);
+  }
+  .pill.danger {
+    color: var(--danger, #ff5470);
+    border-color: var(--danger, #ff5470);
+  }
+  .pill.warn {
+    color: var(--warn, #fbbf24);
+    border-color: var(--warn, #fbbf24);
+  }
+  .pill.muted {
+    color: var(--fg-muted, #8a93a6);
+    border-color: var(--fg-muted, #8a93a6);
+  }
+  .qual-danger { color: var(--danger, #ff5470); }
+  .qual-warn { color: var(--warn, #fbbf24); }
+  .qual-ok { color: var(--success, #4ade80); }
+  .qual-muted { color: var(--fg-muted, #8a93a6); }
+  .qual-note {
+    font-size: 0.8rem;
+    color: var(--fg-muted, #8a93a6);
+    margin: 2px 0 0;
+  }
+  .qual-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+  }
+  .qual-bar {
+    display: grid;
+    grid-template-columns: 92px 1fr 84px;
+    gap: 10px;
+    align-items: center;
+    font-size: 0.82rem;
+  }
+  .qual-bar .track {
+    background: var(--bg-elev-2, #232938);
+    border-radius: 3px;
+    height: 10px;
+    overflow: hidden;
+  }
+  .qual-bar .fill {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+  }
+  .qual-bar .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .qual-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.8rem;
+    color: var(--fg-muted, #8a93a6);
+  }
+  .qual-live .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success, #4ade80);
+  }
+  .qual-live.paused .dot {
+    background: var(--fg-muted, #8a93a6);
+  }
+</style>
+{% endblock %}
+{% block content %}
+
+<div class="qual">
+  <div class="page-header">
+    <div>
+      <h1 class="qual-title">Quality — code composition</h1>
+      <p class="muted qual-scope">
+        {{ scope }} &middot; {{ dimension_label }} ({{ side_label }}) &middot; window
+        {{ window_label }} &middot; bucket {{ bucket_label }} &middot; times in
+        <strong>{{ tz_label }}</strong> &middot; as of {{ generated_at }}
+      </p>
+    </div>
+    <div class="actions">
+      <span class="qual-live" id="live-state"><span class="dot"></span>{{ refresh_label }}</span>
+      <button type="button" class="button" id="live-toggle">Pause</button>
+      <a class="button" href="{{ list_url }}">Open this filter in the list</a>
+      <a class="button" href="{{ dashboard_url }}">Dashboard</a>
+    </div>
+  </div>
+
+  {% if let Some(err) = query_error %}
+  <p class="warn-box">
+    Some of the numbers could not be loaded — {{ err }}. The rest of the page is unaffected.
+  </p>
+  {% endif %}
+
+  {# Every control is a plain link, so the page works without
+     JavaScript and every link carries the current filter with it. #}
+  <section class="qual-card">
+    <div class="qual-controls">
+      <span class="muted">dimension</span>
+      <a href="{{ dim_number_url }}"{% if is_number %} class="on"{% endif %}>phone number</a>
+      <a href="{{ dim_ip_url }}"{% if is_ip %} class="on"{% endif %}>signalling IP</a>
+      <span class="qual-sep"></span>
+      <span class="muted">side</span>
+      <a href="{{ side_caller_url }}"{% if is_caller %} class="on"{% endif %}>caller</a>
+      <a href="{{ side_callee_url }}"{% if is_callee %} class="on"{% endif %}>called</a>
+    </div>
+    <div class="qual-controls">
+      <span class="muted">window</span>
+      {% for c in window_choices %}
+      <a href="{{ c.url }}"{% if c.active %} class="on"{% endif %}>{{ c.label }}</a>
+      {% endfor %}
+      <span class="qual-sep"></span>
+      <span class="muted">bucket</span>
+      {% for c in bucket_choices %}
+      <a href="{{ c.url }}"{% if c.active %} class="on"{% endif %}>{{ c.label }}</a>
+      {% endfor %}
+    </div>
+    <div class="qual-controls">
+      <span class="muted">compared with</span>
+      {% for c in baseline_choices %}
+      <a href="{{ c.url }}"{% if c.active %} class="on"{% endif %}>{{ c.label }}</a>
+      {% endfor %}
+      <span class="qual-sep"></span>
+      <span class="muted">refresh</span>
+      {% for c in refresh_choices %}
+      <a href="{{ c.url }}"{% if c.active %} class="on"{% endif %}>{{ c.label }}</a>
+      {% endfor %}
+    </div>
+    <p class="qual-note">
+      The answer rate is 2xx over every call in the window — a call with no
+      recorded SIP response counts as not answered. The change is measured
+      against {{ baseline_label }}.
+    </p>
+  </section>
+
+  {# What changed — the panel the operator opens the page for. #}
+  <section class="qual-card">
+    <h2>What changed</h2>
+    <p class="qual-note">{{ changes_note }}</p>
+    {% if !changes.is_empty() %}
+    <table class="qual-table">
+      <thead>
+        <tr>
+          <th>{{ dimension_label }}</th>
+          <th>state</th>
+          <th class="num">calls</th>
+          <th>what happened</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in changes %}
+        <tr>
+          <td class="mono">{{ c.member }}</td>
+          <td><span class="pill {{ c.state_class }}">{{ c.state }}</span></td>
+          <td class="num">{{ c.calls }}</td>
+          <td class="{{ c.note_class }}">{{ c.note }}</td>
+          <td><a href="{{ c.drill_url }}">why &rarr;</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+
+  {# The composition over time: one row per member, one column per
+     bucket, and the code mix of that bucket in the cell. #}
+  <section class="qual-card">
+    <h2>Composition over time</h2>
+    <p class="qual-note">{{ members_label }} · {{ matrix_note }}</p>
+    {{ matrix_html|safe }}
+  </section>
+
+  {# The numbers behind the matrix. #}
+  <section class="qual-card">
+    <h2>Composition</h2>
+    <table class="qual-table">
+      <thead>
+        <tr>
+          <th>{{ dimension_label }}</th>
+          <th>state</th>
+          <th class="num">calls</th>
+          <th class="num">answer rate</th>
+          <th class="num">change</th>
+          <th class="num">volume</th>
+          <th class="num">2xx</th>
+          <th class="num">3xx</th>
+          <th class="num">4xx</th>
+          <th class="num">5xx/6xx</th>
+          <th class="num">no reply</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+        <tr{% if !r.judged %} class="unjudged"{% endif %}>
+          <td class="mono">{{ r.member }}</td>
+          <td><span class="pill {{ r.state_class }}">{{ r.state }}</span></td>
+          <td class="num">{{ r.calls }}</td>
+          <td class="num">{{ r.answer_pct }}</td>
+          <td class="num qual-{{ r.delta_class }}">{{ r.delta_text }}</td>
+          <td class="num qual-muted">{{ r.volume_text }}</td>
+          <td class="num">{{ r.c2xx }}</td>
+          <td class="num">{{ r.c3xx }}</td>
+          <td class="num">{{ r.c4xx }}</td>
+          <td class="num">{{ r.c5xx }}</td>
+          <td class="num">{{ r.cnone }}</td>
+          <td>
+            <a href="{{ r.drill_url }}">why &rarr;</a>
+            &middot; <a href="{{ r.list_url }}">list</a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  {# The drill-down: the exact codes behind one member. #}
+  {% if let Some(d) = drill %}
+  <section class="qual-card">
+    <h2>{{ d.member }} — why</h2>
+    <p class="qual-note">
+      {{ d.total }} calls in the window.
+      <a href="{{ d.list_url }}">Open these calls in the list</a>
+      &middot;
+      <a href="{{ d.close_url }}">close</a>
+    </p>
+    <div class="qual-bars">
+      {% for c in d.codes %}
+      <div class="qual-bar">
+        <span class="mono">{{ c.code }}</span>
+        <span class="track">
+          <span class="fill" style="width:{{ c.share }};background:var(--{{ c.css }}, #8a93a6)"></span>
+        </span>
+        <span class="num">{{ c.calls }} &middot; {{ c.share }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% if !d.reasons.is_empty() %}
+    <h3 style="font-size:.85rem;margin:14px 0 2px">Termination reasons</h3>
+    <table class="qual-table">
+      <thead>
+        <tr><th>reason</th><th class="num">calls</th></tr>
+      </thead>
+      <tbody>
+        {% for r in d.reasons %}
+        <tr>
+          <td>{{ r.reason }}</td>
+          <td class="num">{{ r.calls }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+  {% endif %}
+</div>
+
+{% endblock %}
+{% block scripts %}
+<script>
+{% include "_tz_picker.js" %}
+{# The live refresh is a progressive enhancement: the page works
+   without it, and the operator can pause it. #}
+(function () {
+  var every = {{ refresh_secs }};
+  var btn = document.getElementById('live-toggle');
+  var state = document.getElementById('live-state');
+  var PAUSED = 'rusto-quality-paused';
+  var SCROLL = 'rusto-quality-scroll';
+  var paused = false;
+  try { paused = window.sessionStorage.getItem(PAUSED) === '1'; } catch (e) {}
+
+  function paint() {
+    if (btn) { btn.textContent = paused ? 'Resume' : 'Pause'; }
+    if (state) {
+      state.className = paused ? 'qual-live paused' : 'qual-live';
+      state.lastChild.textContent = paused ? ' paused' : (every > 0 ? ' live, every ' + every + 's' : ' live refresh off');
+    }
+  }
+
+  if (btn) {
+    btn.addEventListener('click', function () {
+      paused = !paused;
+      try { window.sessionStorage.setItem(PAUSED, paused ? '1' : '0'); } catch (e) {}
+      paint();
+      if (!paused) { window.location.reload(); }
+    });
+  }
+
+  // Keep the scroll position across the reload, so a live page does
+  // not throw the operator back to the top every 30 seconds.
+  try {
+    var saved = window.sessionStorage.getItem(SCROLL);
+    if (saved) { window.scrollTo(0, parseInt(saved, 10) || 0); }
+    window.addEventListener('beforeunload', function () {
+      window.sessionStorage.setItem(SCROLL, String(window.scrollY));
+    });
+  } catch (e) {}
+
+  paint();
+  if (every > 0 && !paused) {
+    window.setTimeout(function () { window.location.reload(); }, every * 1000);
+  }
+})();
+</script>
+{% endblock %}

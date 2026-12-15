@@ -78,6 +78,36 @@ An open-source web GUI for [VoIPmonitor](https://www.voipmonitor.org/), written 
     driver) does not matter — the app shifts the stored `calldate`
     values in Rust, and the SQL deliberately avoids timezone-dependent
     functions
+- **Quality — code composition** (`GET /quality`) — the page that answers
+  *who is failing*, next to the dashboard's *how is the traffic*. The calls
+  are grouped by **member** — a phone number or a signalling IP, as two
+  separate dimensions (in a relayed deployment the signalling address is
+  often our own PBX, and the RTP address is a different host again) — and
+  the composition of the final SIP response codes is shown three ways:
+  - **What changed** — the members that moved against the baseline, ranked
+    by severity: the answer rate fell, the traffic collapsed, the traffic
+    stopped, or new traffic is failing. The **state badge** (ok / degraded
+    / failing / stopped) and the **change** are separate columns, so a
+    member that has been broken for a week does not read as "steady"
+  - **Composition over time** — a matrix of members against time buckets
+    (15 / 30 / 60 minutes); every cell is a stacked bar of the code mix
+    with the call count under it. The bar shows the *mix*, the number the
+    *volume*
+  - **Composition** — the same mix as numbers, plus the answer rate and the
+    change against the baseline
+  - A **drill-down** (`?member=…`) shows the exact codes and the
+    termination reasons behind one member, and links to its calls in the
+    list
+  - The **answer rate** (2xx over every call) is the headline metric; a
+    call with no recorded SIP response counts as not answered. Nothing is
+    judged below a **volume floor** (20 calls), so one failed call never
+    reads as an outage
+  - The **baseline** is the previous window of the same length by default
+    (`?baseline=prev`), with *yesterday* and *none* as options. The window
+    starts at **15 minutes** (`?window=15|30|60|180|360|1440`)
+  - **Live refresh** (`?refresh=15|30|60|0`) — the page reloads itself,
+    with a pause button and the scroll position kept. Every control is a
+    plain link, so the page also works with JavaScript switched off
 - **Triggers** — rules of the shape "if this filter matches more than N
   calls in the last W minutes, fire". A rule is written in the **same
   query-string language as the CDR list** (`sip_code=4,5&loss_min=2`), so

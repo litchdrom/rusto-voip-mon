@@ -152,6 +152,7 @@ fn build_router(config: &Config, state: AppState) -> Router {
     let protected = Router::new()
         .route("/", get(routes::cdr::cdr_list))
         .route("/dashboard", get(routes::dashboard::dashboard))
+        .route("/quality", get(routes::quality::quality))
         .route("/cdr/:id", get(routes::cdr::cdr_detail))
         .route("/cdr/:id/rtp-chart.json", get(routes::cdr::rtp_chart_json))
         .route("/cdr/:id/audio.wav", get(routes::cdr::cdr_audio_wav))

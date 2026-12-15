@@ -159,6 +159,7 @@ mod tests {
         ("base.html", include_str!("../templates/base.html")),
         ("cdr_list.html", include_str!("../templates/cdr_list.html")),
         ("dashboard.html", include_str!("../templates/dashboard.html")),
+        ("quality.html", include_str!("../templates/quality.html")),
         ("login.html", include_str!("../templates/login.html")),
         ("users_list.html", include_str!("../templates/users_list.html")),
         ("users_form.html", include_str!("../templates/users_form.html")),

@@ -692,6 +692,192 @@ fn heatmap_style() -> &'static str {
      </style>"#
 }
 
+
+/// One cell of the composition matrix: the code mix of one member in
+/// one time bucket.
+#[derive(Debug, Clone)]
+pub struct MixCell {
+    /// The segments of the stacked bar, in draw order: the colour and
+    /// the number of calls.
+    pub segments: Vec<(&'static str, i64)>,
+    /// The total number of calls in the cell.
+    pub value: String,
+    /// The hover tooltip -- the breakdown, in full.
+    pub title: String,
+}
+
+/// The composition matrix: one row per member, one column per time
+/// bucket, and a stacked bar of the code mix in every cell.
+///
+/// A table, like the heatmap, because a grid this wide has to scroll:
+/// the time header and the member-name column stick while the buckets
+/// scroll under them. Pure CSS -- the page still needs no JavaScript.
+///
+/// The bar shows the *mix* (the shares of each code class), not the
+/// volume: a member whose traffic halved and still fails everything
+/// looks exactly the same as one that always failed everything, and
+/// the number under the bar is what tells the two apart.
+pub fn composition_matrix(
+    title: &str,
+    rows: &[String],
+    cols: &[HeatColumn],
+    cells: &[Vec<Option<MixCell>>],
+    legend: &[(&str, &str)],
+) -> String {
+    let mut out = String::with_capacity(2048 + cells.len() * 96);
+    out.push_str("<div class=\"mx\">");
+    out.push_str(composition_style());
+    // The panel around the matrix may already carry a heading, so an
+    // empty title renders no title at all.
+    if !title.is_empty() {
+        out.push_str(&format!(
+            "<span class=\"mx-title\">{}</span>",
+            esc(title)
+        ));
+    }
+    out.push_str("<div class=\"mx-scroll\"><table class=\"mx-table\">");
+
+    // --- the header: a row per day, then the times.
+    let has_days = cols.iter().any(|c| !c.day.is_empty());
+    out.push_str("<thead>");
+    if has_days {
+        out.push_str("<tr class=\"mx-dayrow\"><th class=\"mx-corner\"></th>");
+        let mut i = 0usize;
+        while i < cols.len() {
+            let day = cols[i].day.clone();
+            let mut span = 1usize;
+            while i + span < cols.len() && cols[i + span].day == day {
+                span += 1;
+            }
+            out.push_str(&format!(
+                "<th class=\"mx-day\" colspan=\"{span}\">{}</th>",
+                esc(&day)
+            ));
+            i += span;
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("<tr class=\"mx-timerow\"><th class=\"mx-corner\">member</th>");
+    // The time labels are thinned out to the width of the narrowest
+    // cell, so they never touch.
+    let label_w = cols
+        .iter()
+        .map(|c| text_width(&c.label))
+        .fold(0.0f64, f64::max);
+    let step = ((label_w / MIX_CELL_MIN_W).ceil() as usize).max(1);
+    for (j, col) in cols.iter().enumerate() {
+        if j % step == 0 {
+            out.push_str(&format!(
+                "<th title=\"{}\">{}</th>",
+                esc(&col.title),
+                esc(&col.label)
+            ));
+        } else {
+            out.push_str(&format!("<th title=\"{}\"></th>", esc(&col.title)));
+        }
+    }
+    out.push_str("</tr></thead><tbody>");
+
+    // --- the rows.
+    for (i, row) in rows.iter().enumerate() {
+        out.push_str(&format!(
+            "<tr><th class=\"mx-row\" scope=\"row\">{}</th>",
+            esc(row)
+        ));
+        let row_cells = cells.get(i);
+        for j in 0..cols.len() {
+            match row_cells.and_then(|r| r.get(j)).and_then(|c| c.as_ref()) {
+                Some(c) => {
+                    let total: i64 = c.segments.iter().map(|(_, v)| *v).sum();
+                    let mut bar = String::from("<span class=\"mx-bar\">");
+                    for (color, value) in &c.segments {
+                        if *value <= 0 || total <= 0 {
+                            continue;
+                        }
+                        let pct = *value as f64 * 100.0 / total as f64;
+                        bar.push_str(&format!(
+                            "<i style=\"background:{color};width:{pct:.2}%\"></i>"
+                        ));
+                    }
+                    bar.push_str("</span>");
+                    out.push_str(&format!(
+                        "<td title=\"{}\">{bar}<span class=\"mx-num\">{}</span></td>",
+                        esc(&c.title),
+                        esc(&c.value)
+                    ));
+                }
+                None => {
+                    // An empty bucket still gets a cell, so the grid
+                    // reads as a grid.
+                    out.push_str("<td class=\"mx-empty\"></td>");
+                }
+            }
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table></div>");
+
+    // --- the legend.
+    if !legend.is_empty() {
+        out.push_str("<div class=\"mx-legend\">");
+        for (color, label) in legend {
+            out.push_str(&format!(
+                "<span class=\"mx-chip\"><i style=\"background:{}\"></i>{}</span>",
+                color,
+                esc(label)
+            ));
+        }
+        out.push_str("</div>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// The narrowest a matrix cell may get, in pixels. A grid with more
+/// buckets than fit on the page scrolls sideways instead of shrinking
+/// the cells into an unreadable smear.
+const MIX_CELL_MIN_W: f64 = 64.0;
+
+/// The matrix's own stylesheet, embedded in the markup it styles.
+///
+/// The page's CSS is served from disk while the HTML comes from the
+/// binary, so a stale style.css must not be able to turn the matrix
+/// into an unreadable grid.
+fn composition_style() -> &'static str {
+    r#"<style>
+     .mx{--mx-cell-min:64px}
+     .mx-title{display:block;font-weight:600;font-size:.95rem;margin:0 0 8px}
+     .mx-scroll{overflow-x:auto;border:1px solid var(--border,#2a3142);border-radius:6px}
+     .mx-table{border-collapse:separate;border-spacing:0;width:100%}
+     .mx-table th,.mx-table td{padding:0;margin:0}
+     .mx-corner{position:sticky;left:0;z-index:3;background:var(--bg-elev,#1a1f2b);
+        text-align:left;padding:4px 8px;font-weight:600;white-space:nowrap;min-width:130px}
+     .mx-dayrow th{position:sticky;top:0;z-index:2;background:var(--bg-elev,#1a1f2b);
+        padding:3px 6px;font-size:.72rem;color:var(--fg-muted,#8a93a6);font-weight:600;
+        text-align:left;border-bottom:1px solid var(--border,#2a3142);white-space:nowrap}
+     .mx-timerow th{position:sticky;top:0;z-index:1;background:var(--bg-elev,#1a1f2b);
+        padding:3px 4px;font-size:.7rem;color:var(--fg-muted,#8a93a6);font-weight:400;
+        min-width:var(--mx-cell-min);white-space:nowrap}
+     .mx-row{position:sticky;left:0;z-index:1;background:var(--bg-elev,#1a1f2b);
+        text-align:left;padding:3px 8px;font-weight:400;white-space:nowrap;
+        max-width:200px;overflow:hidden;text-overflow:ellipsis}
+     .mx-table td{position:relative;min-width:var(--mx-cell-min);
+        border-left:1px solid var(--border,#2a3142);
+        border-top:1px solid var(--border,#2a3142);
+        padding:3px 4px;text-align:center}
+     .mx-bar{display:block;height:8px;border-radius:2px;overflow:hidden;
+        background:var(--bg-elev-2,#232938);display:flex}
+     .mx-bar i{display:block;height:100%}
+     .mx-num{display:block;color:var(--fg,#e6e9ef);font-size:.68rem;
+        font-variant-numeric:tabular-nums;margin-top:1px}
+     .mx-empty{background:var(--bg-elev-2,#232938)}
+     .mx-legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:10px;
+        font-size:.78rem;color:var(--fg,#e6e9ef)}
+     .mx-chip{display:inline-flex;align-items:center;gap:6px}
+     .mx-chip i{width:10px;height:10px;border-radius:2px;display:inline-block}
+     </style>"#
+}
+
 /// A horizontal bar chart — the shape that fits phone numbers, sensor
 /// names and SIP codes, where the label matters more than the shape.
 ///
@@ -970,6 +1156,52 @@ mod tests {
         assert!(html.contains("hm-empty"), "got: {html}");
         // The legend rides along.
         assert!(html.contains("4xx client error"), "got: {html}");
+    }
+
+
+    /// The composition matrix is a table: one row per member, one
+    /// column per bucket, and a stacked bar of the code mix in every
+    /// cell.
+    #[test]
+    fn the_composition_matrix_has_a_bar_per_bucket() {
+        let cols = vec![
+            HeatColumn {
+                label: "14:00".into(),
+                day: "2026-12-14".into(),
+                title: "2026-12-14 14:00".into(),
+            },
+            HeatColumn {
+                label: "14:15".into(),
+                day: "2026-12-14".into(),
+                title: "2026-12-14 14:15".into(),
+            },
+        ];
+        let cell = MixCell {
+            segments: vec![(SUCCESS, 8), (DANGER, 2)],
+            value: "10".into(),
+            title: "probe-north -- 2xx: 8, 4xx: 2".into(),
+        };
+        let cells = vec![vec![Some(cell), None]];
+        let html = composition_matrix(
+            "Code composition over time",
+            &["probe-north".to_string()],
+            &cols,
+            &cells,
+            &[(SUCCESS, "2xx answered"), (DANGER, "4xx client error")],
+        );
+        assert!(html.contains("<table class=\"mx-table\">"), "got: {html}");
+        assert!(html.contains("14:00"), "got: {html}");
+        assert!(html.contains("probe-north"), "got: {html}");
+        assert!(html.contains("mx-bar"), "the cell carries a bar: {html}");
+        // The bar segments carry their share of the cell.
+        assert!(html.contains("width:80.00%"), "got: {html}");
+        assert!(html.contains("width:20.00%"), "got: {html}");
+        // The tooltip carries the breakdown.
+        assert!(html.contains("2xx: 8, 4xx: 2"), "got: {html}");
+        // The empty bucket still gets a cell.
+        assert!(html.contains("mx-empty"), "got: {html}");
+        // The legend rides along.
+        assert!(html.contains("2xx answered"), "got: {html}");
     }
 
     #[test]

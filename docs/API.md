@@ -269,6 +269,56 @@ curl -fsS -b cookies.txt "$HOST/dashboard?loss_min=2" | head -c 2000
 
 The same page lists the configured trigger rules and the firings so far.
 
+## Quality
+
+### `GET /quality`
+
+The code-composition page: the calls grouped by **member** — a phone number
+or a signalling IP — with the composition of the final SIP response codes
+shown as a total, as a timeline and as a drill-down. It is the page that
+answers *who is failing*; the dashboard answers *how is the traffic*.
+
+The page accepts **the same filter parameters as `GET /`** (the CDR list
+filters — `caller`, `src_ip`, `sip_code`, `loss_min`, …) and adds its own:
+
+| Parameter | Values | Default | Meaning |
+|---|---|---|---|
+| `dim` | `number` \| `ip` | `number` | the dimension the calls are grouped by: phone numbers or signalling IPs |
+| `side` | `caller` \| `called` | `caller` | which side of the call the member is taken from |
+| `window` | `15` \| `30` \| `60` \| `180` \| `360` \| `1440` | `60` | the length of the window, in minutes (15 min is the floor) |
+| `bucket` | `15` \| `30` \| `60` | `15` | the bucket size of the timeline, in minutes |
+| `baseline` | `prev` \| `yesterday` \| `none` | `prev` | what the change is measured against |
+| `refresh` | `15` \| `30` \| `60` \| `0` | `30` | the live-refresh interval in seconds; `0` switches it off |
+| `member` | any member key | — | opens the drill-down of one member |
+
+The window ends *now*: the page is about what is happening, not about a
+fixed range. The baseline window is the previous window of the same length
+(`prev`), the same window one day earlier (`yesterday`), or nothing at all
+(`none`).
+
+```bash
+# The last 15 minutes, per caller number, against the previous 15 minutes
+curl -fsS -b cookies.txt "$HOST/quality?window=15&dim=number&side=caller" | head -c 2000
+
+# The same window, but per signalling IP, against yesterday
+curl -fsS -b cookies.txt "$HOST/quality?window=60&dim=ip&baseline=yesterday" | head -c 2000
+
+# The drill-down of one member
+curl -fsS -b cookies.txt "$HOST/quality?window=60&member=%2B15551234567" | head -c 2000
+```
+
+The **answer rate** is the headline metric: 2xx over every call in the
+window, with a call that has no recorded SIP response counted as not
+answered. A member is only judged above a **volume floor** of 20 calls, so
+one failed call never reads as an outage — but a member whose traffic
+collapsed is reported even below the floor, because the collapse is the
+signal.
+
+The live refresh is a progressive enhancement: every control is a plain
+link, so the page works with JavaScript switched off.
+
+---
+
 ## CDR list / detail
 
 ### `GET /`

@@ -4313,6 +4313,36 @@ impl QueryParams {
         }
     }
 
+    /// Rebuild the query string with the given keys set to the given
+    /// values and the given keys dropped.
+    ///
+    /// The quality page drops the drill-down selection when the
+    /// operator changes the dimension -- the selected member belongs
+    /// to the old dimension and means nothing in the new one.
+    pub fn with_all_except(&self, drop: &[&str], pairs: &[(&str, &str)]) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (k, values) in &self.inner {
+            if drop.iter().any(|d| d == k) || pairs.iter().any(|(key, _)| key == k) {
+                continue;
+            }
+            for v in values {
+                parts.push(format!("{}={}", url_encode(k), url_encode(v)));
+            }
+        }
+        for (k, v) in pairs {
+            parts.push(format!("{}={}", url_encode(k), url_encode(v)));
+        }
+        // The map is unordered, so sort the parts -- otherwise the
+        // same link would come out in a different order on every
+        // render.
+        parts.sort();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
+
     /// Every parameter except `key`, as (name, value) pairs.
     ///
     /// The dashboard's sensor form is a GET form: the fields it posts

@@ -64,17 +64,30 @@ pub struct Bucket {
 }
 
 /// Which side of the call a ranking is about.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumberSide {
     Caller,
     Callee,
 }
 
 impl NumberSide {
-    fn column(self) -> &'static str {
+    /// The phone-number column of this side.
+    pub fn column(self) -> &'static str {
         match self {
             NumberSide::Caller => "caller",
             NumberSide::Callee => "called",
+        }
+    }
+
+    /// The SIP *signalling* address column of the same side.
+    ///
+    /// This is not the media address: in a relayed deployment the
+    /// signalling goes PBX -> SBC while the audio goes phone ->
+    /// phone, so the signalling address is often our own box.
+    pub fn ip_column(self) -> &'static str {
+        match self {
+            NumberSide::Caller => "sipcallerip",
+            NumberSide::Callee => "sipcalledip",
         }
     }
 }
@@ -465,6 +478,352 @@ pub fn fmt_talk(secs: i64) -> String {
     }
 }
 
+
+/// The dimension the code composition is grouped by.
+///
+/// A phone number and an IP address answer different questions, so
+/// they are separate dimensions rather than one vague "peer": the
+/// number says *who*, the address says *from where*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberDimension {
+    /// The phone number on one side of the call (`cdr.caller` /
+    /// `cdr.called`).
+    Number,
+    /// The SIP signalling IP on one side of the call
+    /// (`cdr.sipcallerip` / `cdr.sipcalledip`).
+    Ip,
+}
+
+impl MemberDimension {
+    /// What the dimension is called on the page.
+    pub fn label(self) -> &'static str {
+        match self {
+            MemberDimension::Number => "phone number",
+            MemberDimension::Ip => "signalling IP",
+        }
+    }
+
+    /// The short name of the dimension, for the control links.
+    pub fn short(self) -> &'static str {
+        match self {
+            MemberDimension::Number => "number",
+            MemberDimension::Ip => "IP",
+        }
+    }
+
+    /// The SELECT expression that renders the member as text.
+    ///
+    /// The IP column is stored either as an `INT UNSIGNED` or as a
+    /// `VARBINARY(16)`, so the conversion back to a readable address
+    /// happens in SQL -- the column's own shape decides which
+    /// function does it.
+    pub fn select_expr(self, side: NumberSide, ip_shape: IpColumnShape) -> String {
+        match self {
+            MemberDimension::Number => format!("cdr.{}", side.column()),
+            MemberDimension::Ip => format!(
+                "{}(cdr.{})",
+                ip_shape.inet_to_string_function(),
+                side.ip_column()
+            ),
+        }
+    }
+
+    /// The WHERE fragment that keeps only the given members, plus the
+    /// bind values.
+    ///
+    /// The IP variant converts the textual address back into the
+    /// column's native type, so the comparison stays on the column
+    /// itself and the index can still be used.
+    pub fn member_filter(
+        self,
+        side: NumberSide,
+        ip_shape: IpColumnShape,
+        members: &[String],
+    ) -> (String, Vec<String>) {
+        if members.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        match self {
+            MemberDimension::Number => {
+                let cols = members.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                (
+                    format!("cdr.{} IN ({cols})", side.column()),
+                    members.to_vec(),
+                )
+            }
+            MemberDimension::Ip => {
+                let f = ip_shape.inet_function();
+                let cols = members
+                    .iter()
+                    .map(|_| format!("{f}(?)"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    format!("cdr.{} IN ({cols})", side.ip_column()),
+                    members.to_vec(),
+                )
+            }
+        }
+    }
+}
+
+/// One row of the member composition: one member, one time bucket, one
+/// final SIP response code.
+#[derive(Debug, Clone)]
+pub struct MemberCodeCell {
+    /// The start of the bucket, in the operator's timezone.
+    pub at: NaiveDateTime,
+    /// The member the calls belong to -- a phone number or an IP.
+    pub member: String,
+    /// The final SIP response code. 0 = none recorded.
+    pub code: u16,
+    /// How many calls ended on that code.
+    pub calls: i64,
+}
+
+/// How many calls one member carried in a window.
+#[derive(Debug, Clone)]
+pub struct MemberTotal {
+    /// The member -- a phone number or an IP address.
+    pub member: String,
+    /// The calls it carried.
+    pub calls: i64,
+}
+
+/// One member, one final SIP response code, over a whole window.
+#[derive(Debug, Clone)]
+pub struct MemberCodeTotal {
+    pub member: String,
+    pub code: u16,
+    pub calls: i64,
+}
+
+/// One code of one member, with the termination reason behind it.
+#[derive(Debug, Clone)]
+pub struct MemberCodeRow {
+    /// The final SIP response code. 0 = none recorded.
+    pub code: u16,
+    /// The termination reason text, when the live schema has one.
+    pub reason: String,
+    /// How many calls ended that way.
+    pub calls: i64,
+}
+
+/// The SQL expression that renders a termination reason as text.
+///
+/// The reason text lives in the `cdr_reason` lookup table, which only
+/// exists on installs that enabled it -- so the expression follows the
+/// live schema, the same way the CDR list's own columns do.
+fn reason_text_expression(schema: &ReasonSchema) -> String {
+    match (schema.lookup, schema.q850_text_id_col, schema.sip_text_id_col) {
+        (true, Some(_), Some(_)) => "COALESCE(rq.reason, rs.reason)".to_string(),
+        (true, Some(_), None) => "rq.reason".to_string(),
+        (true, None, Some(_)) => "rs.reason".to_string(),
+        _ => "NULL".to_string(),
+    }
+}
+
+/// The busiest members of a window.
+///
+/// This is the page's working set: the matrix, the table and the
+/// drill-down talk about these members and no others. A window with
+/// thousands of phone numbers on it cannot be drawn, and the members
+/// that matter are the ones carrying the traffic.
+pub async fn top_members(
+    pool: &MySqlPool,
+    f: &NormalizedFilters,
+    ip_shape: IpColumnShape,
+    op_tz_secs: i32,
+    db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
+    dim: MemberDimension,
+    side: NumberSide,
+    limit: u32,
+) -> Result<Vec<MemberTotal>, sqlx::Error> {
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
+    let expr = dim.select_expr(side, ip_shape);
+    // An unrecorded address is not a member -- it would otherwise
+    // show up as a row of its own on the page.
+    let where_sql = with_extra(
+        &where_sql,
+        &format!("({expr}) IS NOT NULL AND ({expr}) <> '' AND ({expr}) <> '0.0.0.0'"),
+    );
+    let sql = format!(
+        "SELECT {expr} AS member, COUNT(*) AS calls \
+         FROM {from} {where_sql} GROUP BY member ORDER BY calls DESC, member LIMIT ?",
+        expr = expr,
+        from = cdr_from_clause(reason_schema),
+        where_sql = where_sql,
+    );
+    let q = crate::bind_filters!(sqlx::query(&sql), &binds).bind(limit);
+    let rows = q.fetch_all(pool).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let member: String = row.try_get("member")?;
+        let calls: i64 = row.try_get("calls")?;
+        out.push(MemberTotal { member, calls });
+    }
+    Ok(out)
+}
+
+/// The code composition of the given members, bucket by bucket.
+///
+/// The buckets are cut in the **stored** clock and re-labelled in the
+/// operator's timezone, like the dashboard's heatmap: bucketing in the
+/// database's own naive time keeps the query free of session-TZ
+/// surprises.
+pub async fn composition_by_member(
+    pool: &MySqlPool,
+    f: &NormalizedFilters,
+    ip_shape: IpColumnShape,
+    op_tz_secs: i32,
+    db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
+    dim: MemberDimension,
+    side: NumberSide,
+    members: &[String],
+    bucket_minutes: u32,
+) -> Result<Vec<MemberCodeCell>, sqlx::Error> {
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
+    let expr = dim.select_expr(side, ip_shape);
+    let (mfilter, mbinds) = dim.member_filter(side, ip_shape, members);
+    let where_sql = with_extra(&where_sql, &format!("({mfilter})"));
+    let sql = format!(
+        "SELECT DATE_FORMAT(DATE_SUB(cdr.calldate, INTERVAL (MINUTE(cdr.calldate) MOD {bucket_minutes}) MINUTE), '%Y-%m-%d %H:%i:00') AS bucket, \
+                {expr} AS member, \
+                cdr.lastSIPresponseNum AS code, \
+                COUNT(*) AS calls \
+         FROM {from} {where_sql} GROUP BY bucket, member, code ORDER BY member, bucket, code",
+        bucket_minutes = bucket_minutes,
+        expr = expr,
+        from = cdr_from_clause(reason_schema),
+        where_sql = where_sql,
+    );
+    let mut q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    for m in mbinds {
+        q = q.bind(m);
+    }
+    let rows = q.fetch_all(pool).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let bucket: String = row.try_get("bucket")?;
+        let member: String = row.try_get("member")?;
+        let code: Option<u16> = row.try_get("code")?;
+        let calls: i64 = row.try_get("calls")?;
+        let stored = NaiveDateTime::parse_from_str(&bucket, "%Y-%m-%d %H:%M:00").unwrap_or_default();
+        out.push(MemberCodeCell {
+            at: to_operator_time(stored, op_tz_secs, db_tz_secs),
+            member,
+            code: code.unwrap_or(0),
+            calls,
+        });
+    }
+    Ok(out)
+}
+
+/// The code composition of the given members over a whole window.
+///
+/// This is the baseline's shape -- the same numbers the current
+/// window's cells add up to, but without the per-bucket split.
+pub async fn member_code_totals(
+    pool: &MySqlPool,
+    f: &NormalizedFilters,
+    ip_shape: IpColumnShape,
+    op_tz_secs: i32,
+    db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
+    dim: MemberDimension,
+    side: NumberSide,
+    members: &[String],
+) -> Result<Vec<MemberCodeTotal>, sqlx::Error> {
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
+    let expr = dim.select_expr(side, ip_shape);
+    let (mfilter, mbinds) = dim.member_filter(side, ip_shape, members);
+    let where_sql = with_extra(&where_sql, &format!("({mfilter})"));
+    let sql = format!(
+        "SELECT {expr} AS member, cdr.lastSIPresponseNum AS code, COUNT(*) AS calls \
+         FROM {from} {where_sql} GROUP BY member, code ORDER BY member, code",
+        expr = expr,
+        from = cdr_from_clause(reason_schema),
+        where_sql = where_sql,
+    );
+    let mut q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    for m in mbinds {
+        q = q.bind(m);
+    }
+    let rows = q.fetch_all(pool).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let member: String = row.try_get("member")?;
+        let code: Option<u16> = row.try_get("code")?;
+        let calls: i64 = row.try_get("calls")?;
+        out.push(MemberCodeTotal {
+            member,
+            code: code.unwrap_or(0),
+            calls,
+        });
+    }
+    Ok(out)
+}
+
+/// The codes and termination reasons of one member.
+///
+/// This is the drill-down: the composition says *that* a member is
+/// failing, this says *why* -- which code, and what the other end
+/// said when it hung up.
+pub async fn member_code_breakdown(
+    pool: &MySqlPool,
+    f: &NormalizedFilters,
+    ip_shape: IpColumnShape,
+    op_tz_secs: i32,
+    db_tz_secs: i32,
+    reason_schema: &ReasonSchema,
+    dim: MemberDimension,
+    side: NumberSide,
+    member: &str,
+    limit: u32,
+) -> Result<Vec<MemberCodeRow>, sqlx::Error> {
+    let (where_sql, binds) = f.to_where(ip_shape, op_tz_secs, db_tz_secs, reason_schema);
+    let (mfilter, mbinds) = dim.member_filter(side, ip_shape, &[member.to_string()]);
+    let where_sql = with_extra(&where_sql, &format!("({mfilter})"));
+    let reason_expr = reason_text_expression(reason_schema);
+    let sql = format!(
+        "SELECT cdr.lastSIPresponseNum AS code, {reason_expr} AS reason, COUNT(*) AS calls \
+         FROM {from} {where_sql} GROUP BY code, reason ORDER BY calls DESC LIMIT ?",
+        reason_expr = reason_expr,
+        from = cdr_from_clause(reason_schema),
+        where_sql = where_sql,
+    );
+    let mut q = crate::bind_filters!(sqlx::query(&sql), &binds);
+    for m in mbinds {
+        q = q.bind(m);
+    }
+    let q = q.bind(limit);
+    let rows = q.fetch_all(pool).await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let code: Option<u16> = row.try_get("code")?;
+        let reason: Option<String> = row.try_get("reason")?;
+        let calls: i64 = row.try_get("calls")?;
+        out.push(MemberCodeRow {
+            code: code.unwrap_or(0),
+            reason: reason.unwrap_or_default(),
+            calls,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +871,73 @@ mod tests {
     fn the_number_side_maps_to_a_column() {
         assert_eq!(NumberSide::Caller.column(), "caller");
         assert_eq!(NumberSide::Callee.column(), "called");
+        assert_eq!(NumberSide::Caller.ip_column(), "sipcallerip");
+        assert_eq!(NumberSide::Callee.ip_column(), "sipcalledip");
+    }
+
+    /// The two dimensions read different columns -- a number is not
+    /// an address, and the page must never pretend otherwise.
+    #[test]
+    fn the_dimension_reads_its_own_column() {
+        assert_eq!(
+            MemberDimension::Number.select_expr(NumberSide::Caller, IpColumnShape::LegacyInt),
+            "cdr.caller"
+        );
+        assert_eq!(
+            MemberDimension::Number.select_expr(NumberSide::Callee, IpColumnShape::LegacyInt),
+            "cdr.called"
+        );
+        // The IP dimension renders the address as text -- with the
+        // function the live column shape needs.
+        assert_eq!(
+            MemberDimension::Ip.select_expr(NumberSide::Caller, IpColumnShape::LegacyInt),
+            "INET_NTOA(cdr.sipcallerip)"
+        );
+        assert_eq!(
+            MemberDimension::Ip.select_expr(NumberSide::Callee, IpColumnShape::Varbinary),
+            "INET6_NTOA(cdr.sipcalledip)"
+        );
+    }
+
+    /// The member filter binds the members as plain values -- the IP
+    /// variant converts them back into the column's own type, so the
+    /// comparison still uses the index.
+    #[test]
+    fn the_member_filter_binds_the_members() {
+        let members = vec!["+15551234567".to_string(), "+15559876543".to_string()];
+        let (sql, binds) =
+            MemberDimension::Number.member_filter(NumberSide::Caller, IpColumnShape::LegacyInt, &members);
+        assert_eq!(sql, "cdr.caller IN (?,?)");
+        assert_eq!(binds, members);
+
+        let (sql, binds) =
+            MemberDimension::Ip.member_filter(NumberSide::Callee, IpColumnShape::Varbinary, &members);
+        assert_eq!(sql, "cdr.sipcalledip IN (INET6_ATON(?),INET6_ATON(?))");
+        assert_eq!(binds, members);
+
+        // No members, no clause -- an empty IN () is a SQL error.
+        let (sql, binds) =
+            MemberDimension::Number.member_filter(NumberSide::Caller, IpColumnShape::LegacyInt, &[]);
+        assert!(sql.is_empty());
+        assert!(binds.is_empty());
+    }
+
+    /// The reason text follows the live schema: an install without
+    /// the `cdr_reason` lookup table must not name a column that is
+    /// not there.
+    #[test]
+    fn the_reason_expression_follows_the_schema() {
+        assert_eq!(reason_text_expression(&ReasonSchema::UNSUPPORTED), "NULL");
+        let both = ReasonSchema {
+            q850_text_id_col: Some("reason_q850_text_id"),
+            sip_text_id_col: Some("reason_sip_text_id"),
+            q850_cause: true,
+            sip_cause: true,
+            lookup: true,
+        };
+        assert_eq!(
+            reason_text_expression(&both),
+            "COALESCE(rq.reason, rs.reason)"
+        );
     }
 }
