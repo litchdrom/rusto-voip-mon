@@ -872,7 +872,7 @@ fn composition_style() -> &'static str {
     r#"<style>
      .mx{--mx-cell-min:64px}
      .mx-title{display:block;font-weight:600;font-size:.95rem;margin:0 0 8px}
-     .mx-scroll{overflow-x:auto;border:1px solid var(--border,#2a3142);border-radius:6px}
+     .mx-scroll{overflow-x:auto;border:0;border-radius:6px}
      .mx-table{border-collapse:separate;border-spacing:0;width:100%}
      .mx-table th,.mx-table td{padding:0;margin:0}
      .mx-corner{position:sticky;left:0;z-index:3;background:var(--bg-elev,#1a1f2b);

@@ -872,9 +872,9 @@ pub async fn quality(
         let volume_text = if base_calls > 0 {
             let pct = (calls - base_calls) as f64 * 100.0 / base_calls as f64;
             if pct.abs() < 0.05 {
-                "volume steady".to_string()
+                "steady".to_string()
             } else {
-                format!("volume {:+.0}%", pct)
+                format!("{:+.0}%", pct)
             }
         } else if calls > 0 {
             "new traffic".to_string()
@@ -1625,7 +1625,7 @@ mod quality_tests {
                 } else {
                     "muted"
                 },
-                volume_text: format!("volume {:+.0}%", delta / 3.0),
+                volume_text: format!("{:+.0}%", delta / 3.0),
                 bar_html: chart::mix_bar(
                     &preview_segments(answered, failed),
                     total,
@@ -1873,7 +1873,7 @@ number is the volume"
                 answer_pct: "41.0%".to_string(),
                 delta_text: "-48.0 pp".to_string(),
                 delta_class: "danger",
-                volume_text: "volume -16%".to_string(),
+                volume_text: "-16%".to_string(),
                 bar_html: chart::mix_bar(
                     &[chart::MixSegment {
                         color: chart::SUCCESS,
