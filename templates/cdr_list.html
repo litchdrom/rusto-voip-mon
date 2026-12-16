@@ -276,7 +276,7 @@
       <th class="select-col">
         <input type="checkbox" id="cdr-select-all" title="Select all rows on this page">
       </th>
-      <th>calldate</th>
+      <th class="calldate">calldate</th>
       <th>caller</th>
       <th>called</th>
       <th>src IP</th>
@@ -290,7 +290,6 @@
       <th class="num">MOS</th>
       <th class="num">lost (a/b)</th>
       <th>sensor</th>
-      <th></th>
     </tr>
   </thead>
   <tbody>
@@ -305,8 +304,14 @@
                title="Select CDR {{ c.id }} for batch download">
         {% endif %}
       </td>
-      <td>{{ c.calldate.format("%Y-%m-%d %H:%M:%S") }}</td>
-      <td>{{ c.caller.as_deref().unwrap_or("") }}</td>
+      <td class="calldate">{{ c.calldate.format("%Y-%m-%d %H:%M:%S") }}</td>
+      <td>
+        {% if let Some(caller) = c.caller.as_deref() %}
+        <a href="{{ base_path }}/cdr/{{ c.id }}" title="Open the call detail">{{ caller }}</a>
+        {% else %}
+        <a href="{{ base_path }}/cdr/{{ c.id }}" title="Open the call detail" class="muted">&#8212;</a>
+        {% endif %}
+      </td>
       <td>{{ c.called.as_deref().unwrap_or("") }}</td>
       <td>{{ c.src_ip_str }}</td>
       <td class="num">{{ c.src_port_str }}</td>
@@ -327,10 +332,9 @@
       <td class="num">{{ c.mos_str }}</td>
       <td class="num">{{ c.a_lost.unwrap_or(0) }} / {{ c.b_lost.unwrap_or(0) }}</td>
       <td>{{ sensor_labels[loop.index0] }}</td>
-      <td><a href="{{ base_path }}/cdr/{{ c.id }}">view</a></td>
     </tr>
     {% else %}
-    <tr><td colspan="16" class="muted center">No CDRs match the current filter.</td></tr>
+    <tr><td colspan="15" class="muted center">No CDRs match the current filter.</td></tr>
     {% endfor %}
   </tbody>
 </table>
